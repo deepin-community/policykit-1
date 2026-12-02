@@ -541,6 +541,16 @@ polkit_agent_session_response (PolkitAgentSession *session,
 
   add_newline = (response_len == 0 || response[response_len - 1] != '\n');
 
+  /* The helper may have already exited (completed/killed) by the time a
+   * pending UI response arrives; writing to a torn-down or NULL stream
+   * would hit the GOutputStream precondition assertion. */
+  if (!session->helper_is_running || session->child_stdin == NULL)
+    {
+      g_warning ("polkit_agent_session_response: helper is not running; dropping response");
+      return;
+    }
+
+
   (void) g_output_stream_write_all (session->child_stdin, response, response_len, NULL, NULL, NULL);
   if (add_newline)
     (void) g_output_stream_write_all (session->child_stdin, newline, 1, NULL, NULL, NULL);
