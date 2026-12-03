@@ -1,3 +1,11 @@
+policykit-1 (126-2deepin7) unstable; urgency=medium
+
+  * Migrate DA token submission to Authenticate1 SetTokenByFD
+    - Remove legacy EncryptKey, SetSymmetricKey and SetToken calls
+    - Fix helper exit deadlock by stopping the stdin parser thread
+
+ -- fuleyi <fuleyi@uniontech.com>  Thu, 03 Dec 2026 11:55:56 +0800
+
 policykit-1 (126-2deepin6) unstable; urgency=medium
 
   * Fix UT-2026-0138: local privilege escalation in polkit-agent-helper-deepin
