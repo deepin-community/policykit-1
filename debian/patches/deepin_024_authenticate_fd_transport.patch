@@ -1,0 +1,3066 @@
+diff --git a/meson.build b/meson.build
+index 23fc327..67b4733 100644
+--- a/meson.build
++++ b/meson.build
+@@ -134,10 +134,8 @@ expat_dep = dependency('expat')
+ assert(cc.has_header('expat.h', dependencies: expat_dep), 'Can\'t find expat.h. Please install expat.')
+ assert(cc.has_function('XML_ParserCreate', dependencies: expat_dep), 'Can\'t find expat library. Please install expat.')
+ 
+-gtk2_dep = dependency('gtk+-2.0')
+ json_c_dep = dependency('json-c')
+ json_glib_dep = dependency('json-glib-1.0')
+-openssl_dep = dependency('openssl')
+ 
+ duktape_req_version = '>= 2.2.0'
+ 
+diff --git a/src/libda/auth/auth-priv.h b/src/libda/auth/auth-priv.h
+index c60ee69..1fa9ba0 100644
+--- a/src/libda/auth/auth-priv.h
++++ b/src/libda/auth/auth-priv.h
+@@ -2,8 +2,6 @@
+ 
+ #include "org.deepin.dde.Authenticate1.h"
+ #include "org.deepin.dde.Authenticate1.Session.h"
+-#include "../encrypt/aes.h"
+-#include "../encrypt/rsa.h"
+ #include "auth.h"
+ 
+ struct _auth_proxy {
+@@ -17,12 +15,6 @@ struct _auth_proxy {
+     void *limit_cb_userdata;
+     signal_status_cb sig_status_cb;
+     void *signal_cb_userdata;
+-
+-    gchar *pubkey;
+-    gint enc_type;
+-    GVariant *enc_method;
+-    gchar *symmetricKey;
+-    pub_key *key;
+ };
+ 
+ #define MAX_BUFF_SIZE (512)
+diff --git a/src/libda/auth/auth.c b/src/libda/auth/auth.c
+index cf4234e..5325df2 100644
+--- a/src/libda/auth/auth.c
++++ b/src/libda/auth/auth.c
+@@ -1,6 +1,13 @@
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
+ #include "org.deepin.dde.Authenticate1.h"
+ #include "org.deepin.dde.Authenticate1.Session.h"
++#include <gio/gunixfdlist.h>
+ #include <stdio.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
+ #include <json-c/json.h>
+ #include "auth-priv.h"
+ 
+@@ -185,7 +192,7 @@ static gboolean has_valid_authenticate_proxy(da_proxy *proxy) {
+ }
+ static gboolean has_valid_session_proxy(da_proxy *proxy) {
+     g_return_val_if_fail((proxy != NULL), FALSE);
+-    g_return_val_if_fail(IS_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION(proxy->session_proxy), FALSE);
++    g_return_val_if_fail(ORG_DEEPIN_DDE_IS_AUTHENTICATE1_SESSION(proxy->session_proxy), FALSE);
+     return TRUE;
+ }
+ 
+@@ -233,7 +240,7 @@ gboolean signal_status_handler(OrgDeepinDdeAuthenticate1Session *object,
+                                gint status,
+                                gchar *msg,
+                                gpointer userdata) {
+-    g_return_val_if_fail(IS_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION(object), FALSE);
++    g_return_val_if_fail(ORG_DEEPIN_DDE_IS_AUTHENTICATE1_SESSION(object), FALSE);
+ 
+     da_proxy *proxy = (da_proxy *)userdata;
+ 
+@@ -295,61 +302,6 @@ int da_create_authenticate(da_proxy *proxy,
+     proxy->session_path = out_path;
+     proxy->username = g_strdup(username);
+ 
+-    GVariant *args = g_variant_new_array(G_VARIANT_TYPE_INT32, NULL, 0);
+-    org_deepin_dde_authenticate1_session_call_encrypt_key_sync(
+-            (OrgDeepinDdeAuthenticate1Session *)(proxy->session_proxy),
+-            0,
+-            args,
+-            &proxy->enc_type,
+-            &proxy->enc_method,
+-            &proxy->pubkey,
+-            NULL,
+-            &callError);
+-    // g_variant_unref(args);
+-
+-    if (callError != NULL) {
+-        error_dup(err, callError);
+-        g_error_free(callError);
+-        g_free(out_path);
+-        return -1;
+-    }
+-
+-    proxy->key = create_pub_key();
+-
+-    int ret = gen_rsa_pubkey(proxy->key, proxy->pubkey);
+-    if (ret) {
+-        error_new(err, "gen rsa error");
+-        g_free(out_path);
+-        return -1;
+-    }
+-
+-    create_symmetric_key(&proxy->symmetricKey);
+-
+-    gchar *encrypt_symmetricKey = NULL;
+-    int len = rsa_encrypt_data(proxy->key, proxy->symmetricKey, (char **)&encrypt_symmetricKey);
+-
+-    GBytes *bytes = g_bytes_new(encrypt_symmetricKey, len);
+-
+-    GVariant *enc_symmetricKey_variant =
+-            g_variant_new_from_bytes(G_VARIANT_TYPE_BYTESTRING, bytes, TRUE);
+-
+-    org_deepin_dde_authenticate1_session_call_set_symmetric_key_sync(
+-            (OrgDeepinDdeAuthenticate1Session *)(proxy->session_proxy),
+-            enc_symmetricKey_variant,
+-            NULL,
+-            &callError);
+-
+-    g_free(encrypt_symmetricKey);
+-    g_bytes_unref(bytes);
+-    // g_variant_unref(enc_symmetricKey_variant);
+-
+-    if (callError != NULL) {
+-        error_dup(err, callError);
+-        g_error_free(callError);
+-        g_free(out_path);
+-        return -1;
+-    }
+-
+     g_signal_connect((OrgDeepinDdeAuthenticate1Session *)(proxy->session_proxy),
+                      "status",
+                      G_CALLBACK(signal_status_handler),
+@@ -620,37 +572,59 @@ int da_signal_connect_limit_updated(da_proxy *proxy, signal_limit_updated_cb cb,
+     return 0;
+ }
+ 
+-int da_session_set_token(da_proxy *proxy,
+-                         const int auth_type,
+-                         const char *password,
+-                         da_error **err) {
++int da_session_set_token_by_fd(da_proxy *proxy,
++                               const int auth_type,
++                               const char *password,
++                               da_error **err) {
+     g_return_val_if_fail(has_valid_session_proxy(proxy), -1);
+     if (password == NULL) {
+         error_new(err, "parameter error.");
+         return -1;
+     }
+-    GError *callError = NULL;
+ 
+-    gchar *encrypt_password;
+-    int encrypt_password_len;
++    int fd = memfd_create("da-token", MFD_CLOEXEC);
++    if (fd < 0) {
++        error_new(err, "memfd_create failed.");
++        return -1;
++    }
+ 
+-    aes_cbc_encrypt(password,
+-                    strlen(password),
+-                    proxy->symmetricKey,
+-                    strlen(proxy->symmetricKey),
+-                    &encrypt_password,
+-                    &encrypt_password_len);
+-    GBytes *bytes = g_bytes_new(encrypt_password, encrypt_password_len);
++    guint32 pwd_len = (guint32)strlen(password);
++    guint32 len_be = GUINT32_TO_BE(pwd_len);
+ 
+-    GVariant *enc_token_variant = g_variant_new_from_bytes(G_VARIANT_TYPE_BYTESTRING, bytes, TRUE);
++    gboolean write_ok = (write(fd, &len_be, sizeof(len_be)) == (ssize_t)sizeof(len_be)) &&
++                        (write(fd, password, pwd_len) == (ssize_t)pwd_len) &&
++                        (lseek(fd, 0, SEEK_SET) == 0);
++    if (!write_ok) {
++        error_new(err, "preparing token fd failed.");
++        close(fd);
++        return -1;
++    }
+ 
+-    org_deepin_dde_authenticate1_session_call_set_token_sync(
+-            (OrgDeepinDdeAuthenticate1Session *)(proxy->session_proxy),
+-            auth_type,
+-            enc_token_variant,
++    GError *callError = NULL;
++    GUnixFDList *fd_list = g_unix_fd_list_new();
++    gint fd_index = g_unix_fd_list_append(fd_list, fd, &callError);
++    close(fd);
++    if (callError != NULL) {
++        error_dup(err, callError);
++        g_error_free(callError);
++        g_object_unref(fd_list);
++        return -1;
++    }
++
++    GVariant *ret = g_dbus_proxy_call_with_unix_fd_list_sync(
++            proxy->session_proxy,
++            "SetTokenByFD",
++            g_variant_new("(i@h)", auth_type, g_variant_new_handle(fd_index)),
++            G_DBUS_CALL_FLAGS_NONE,
++            -1,
++            fd_list,
++            NULL,
+             NULL,
+             &callError);
+-    free(encrypt_password);
++    g_object_unref(fd_list);
++    if (ret != NULL) {
++        g_variant_unref(ret);
++    }
+ 
+     if (callError != NULL) {
+         error_dup(err, callError);
+@@ -960,20 +934,6 @@ void da_dbus_proxy_free(da_proxy *proxy) {
+ 
+     if (proxy->session_path) g_free(proxy->session_path);
+ 
+-    if (proxy->pubkey) {
+-        g_free(proxy->pubkey);
+-    }
+-
+-    if (proxy->enc_method) {
+-        g_variant_unref(proxy->enc_method);
+-    }
+-
+-    if (proxy->symmetricKey) {
+-        g_free(proxy->symmetricKey);
+-    }
+-
+-    pub_key_free(proxy->key);
+-
+     free(proxy);
+ 
+     proxy = NULL;
+diff --git a/src/libda/auth/auth.h b/src/libda/auth/auth.h
+index 233ad59..f63e712 100644
+--- a/src/libda/auth/auth.h
++++ b/src/libda/auth/auth.h
+@@ -106,10 +106,10 @@ int da_prop_get_supported_flags(da_proxy *proxy, int *result);
+ int da_signal_connect_limit_updated(da_proxy *proxy, signal_limit_updated_cb cb, void *userdata);
+ 
+ // after da_create_authenticate, org.deepin.dde.Authenticate1.Session method
+-int da_session_set_token(da_proxy *proxy,
+-                         const int auth_type,
+-                         const char *password,
+-                         da_error **err);
++int da_session_set_token_by_fd(da_proxy *proxy,
++                               const int auth_type,
++                               const char *password,
++                               da_error **err);
+ 
+ int da_session_end(da_proxy *proxy, int flag, int *out_failNum, da_error **err);
+ 
+diff --git a/src/libda/auth/org.deepin.dde.Authenticate1.Session.c b/src/libda/auth/org.deepin.dde.Authenticate1.Session.c
+index dbd662c..df595f5 100644
+--- a/src/libda/auth/org.deepin.dde.Authenticate1.Session.c
++++ b/src/libda/auth/org.deepin.dde.Authenticate1.Session.c
+@@ -1,21 +1,68 @@
+ /*
+- * Generated by gdbus-codegen 2.58.3 from org.deepin.dde.Authenticate1.Session.xml. DO NOT EDIT.
++ * This file is generated by gdbus-codegen, do not modify it.
+  *
+  * The license of this code is the same as for the D-Bus interface description
+- * it was derived from.
++ * it was derived from. Note that it links to GLib, so must comply with the
++ * LGPL linking clauses.
+  */
+ 
+ #ifdef HAVE_CONFIG_H
+ #  include "config.h"
+ #endif
+ 
+-#include "org.deepin.dde.Authenticate1.Session.h"
++#include "src/libda/auth/org.deepin.dde.Authenticate1.Session.h"
+ 
+ #include <string.h>
+ #ifdef G_OS_UNIX
+ #  include <gio/gunixfdlist.h>
+ #endif
+ 
++#ifdef G_ENABLE_DEBUG
++#define g_marshal_value_peek_boolean(v)  g_value_get_boolean (v)
++#define g_marshal_value_peek_char(v)     g_value_get_schar (v)
++#define g_marshal_value_peek_uchar(v)    g_value_get_uchar (v)
++#define g_marshal_value_peek_int(v)      g_value_get_int (v)
++#define g_marshal_value_peek_uint(v)     g_value_get_uint (v)
++#define g_marshal_value_peek_long(v)     g_value_get_long (v)
++#define g_marshal_value_peek_ulong(v)    g_value_get_ulong (v)
++#define g_marshal_value_peek_int64(v)    g_value_get_int64 (v)
++#define g_marshal_value_peek_uint64(v)   g_value_get_uint64 (v)
++#define g_marshal_value_peek_enum(v)     g_value_get_enum (v)
++#define g_marshal_value_peek_flags(v)    g_value_get_flags (v)
++#define g_marshal_value_peek_float(v)    g_value_get_float (v)
++#define g_marshal_value_peek_double(v)   g_value_get_double (v)
++#define g_marshal_value_peek_string(v)   (char*) g_value_get_string (v)
++#define g_marshal_value_peek_param(v)    g_value_get_param (v)
++#define g_marshal_value_peek_boxed(v)    g_value_get_boxed (v)
++#define g_marshal_value_peek_pointer(v)  g_value_get_pointer (v)
++#define g_marshal_value_peek_object(v)   g_value_get_object (v)
++#define g_marshal_value_peek_variant(v)  g_value_get_variant (v)
++#else /* !G_ENABLE_DEBUG */
++/* WARNING: This code accesses GValues directly, which is UNSUPPORTED API.
++ *          Do not access GValues directly in your code. Instead, use the
++ *          g_value_get_*() functions
++ */
++#define g_marshal_value_peek_boolean(v)  (v)->data[0].v_int
++#define g_marshal_value_peek_char(v)     (v)->data[0].v_int
++#define g_marshal_value_peek_uchar(v)    (v)->data[0].v_uint
++#define g_marshal_value_peek_int(v)      (v)->data[0].v_int
++#define g_marshal_value_peek_uint(v)     (v)->data[0].v_uint
++#define g_marshal_value_peek_long(v)     (v)->data[0].v_long
++#define g_marshal_value_peek_ulong(v)    (v)->data[0].v_ulong
++#define g_marshal_value_peek_int64(v)    (v)->data[0].v_int64
++#define g_marshal_value_peek_uint64(v)   (v)->data[0].v_uint64
++#define g_marshal_value_peek_enum(v)     (v)->data[0].v_long
++#define g_marshal_value_peek_flags(v)    (v)->data[0].v_ulong
++#define g_marshal_value_peek_float(v)    (v)->data[0].v_float
++#define g_marshal_value_peek_double(v)   (v)->data[0].v_double
++#define g_marshal_value_peek_string(v)   (v)->data[0].v_pointer
++#define g_marshal_value_peek_param(v)    (v)->data[0].v_pointer
++#define g_marshal_value_peek_boxed(v)    (v)->data[0].v_pointer
++#define g_marshal_value_peek_pointer(v)  (v)->data[0].v_pointer
++#define g_marshal_value_peek_object(v)   (v)->data[0].v_pointer
++#define g_marshal_value_peek_variant(v)  (v)->data[0].v_pointer
++#endif /* !G_ENABLE_DEBUG */
++
+ typedef struct
+ {
+   GDBusArgInfo parent_struct;
+@@ -39,7 +86,8 @@ typedef struct
+ {
+   GDBusPropertyInfo parent_struct;
+   const gchar *hyphen_name;
+-  gboolean use_gvariant;
++  guint use_gvariant : 1;
++  guint emits_changed_signal : 1;
+ } _ExtendedGDBusPropertyInfo;
+ 
+ typedef struct
+@@ -149,6 +197,277 @@ _g_value_equal (const GValue *a, const GValue *b)
+   return ret;
+ }
+ 
++static void
++_g_dbus_codegen_marshal_VOID__INT_INT_STRING (
++    GClosure     *closure,
++    GValue       *return_value G_GNUC_UNUSED,
++    unsigned int  n_param_values,
++    const GValue *param_values,
++    void         *invocation_hint G_GNUC_UNUSED,
++    void         *marshal_data)
++{
++  typedef void (*_GDbusCodegenMarshalVoid_IntIntStringFunc)
++       (void *data1,
++        gint arg_flag,
++        gint arg_status,
++        const gchar *arg_msg,
++        void *data2);
++  _GDbusCodegenMarshalVoid_IntIntStringFunc callback;
++  GCClosure *cc = (GCClosure*) closure;
++  void *data1, *data2;
++
++  g_return_if_fail (n_param_values == 4);
++
++  if (G_CCLOSURE_SWAP_DATA (closure))
++    {
++      data1 = closure->data;
++      data2 = g_value_peek_pointer (param_values + 0);
++    }
++  else
++    {
++      data1 = g_value_peek_pointer (param_values + 0);
++      data2 = closure->data;
++    }
++
++  callback = (_GDbusCodegenMarshalVoid_IntIntStringFunc)
++    (marshal_data ? marshal_data : cc->callback);
++
++  callback (data1,
++            g_marshal_value_peek_int (param_values + 1),
++            g_marshal_value_peek_int (param_values + 2),
++            g_marshal_value_peek_string (param_values + 3),
++            data2);
++}
++
++static void
++_g_dbus_codegen_marshal_BOOLEAN__OBJECT_INT (
++    GClosure     *closure,
++    GValue       *return_value,
++    unsigned int  n_param_values,
++    const GValue *param_values,
++    void         *invocation_hint G_GNUC_UNUSED,
++    void         *marshal_data)
++{
++  typedef gboolean (*_GDbusCodegenMarshalBoolean_ObjectIntFunc)
++       (void *data1,
++        GDBusMethodInvocation *arg_method_invocation,
++        gint arg_flag,
++        void *data2);
++  _GDbusCodegenMarshalBoolean_ObjectIntFunc callback;
++  GCClosure *cc = (GCClosure*) closure;
++  void *data1, *data2;
++  gboolean v_return;
++
++  g_return_if_fail (return_value != NULL);
++  g_return_if_fail (n_param_values == 3);
++
++  if (G_CCLOSURE_SWAP_DATA (closure))
++    {
++      data1 = closure->data;
++      data2 = g_value_peek_pointer (param_values + 0);
++    }
++  else
++    {
++      data1 = g_value_peek_pointer (param_values + 0);
++      data2 = closure->data;
++    }
++
++  callback = (_GDbusCodegenMarshalBoolean_ObjectIntFunc)
++    (marshal_data ? marshal_data : cc->callback);
++
++  v_return =
++    callback (data1,
++              g_marshal_value_peek_object (param_values + 1),
++              g_marshal_value_peek_int (param_values + 2),
++              data2);
++
++  g_value_set_boolean (return_value, v_return);
++}
++
++static void
++_g_dbus_codegen_marshal_BOOLEAN__OBJECT (
++    GClosure     *closure,
++    GValue       *return_value,
++    unsigned int  n_param_values,
++    const GValue *param_values,
++    void         *invocation_hint G_GNUC_UNUSED,
++    void         *marshal_data)
++{
++  typedef gboolean (*_GDbusCodegenMarshalBoolean_ObjectFunc)
++       (void *data1,
++        GDBusMethodInvocation *arg_method_invocation,
++        void *data2);
++  _GDbusCodegenMarshalBoolean_ObjectFunc callback;
++  GCClosure *cc = (GCClosure*) closure;
++  void *data1, *data2;
++  gboolean v_return;
++
++  g_return_if_fail (return_value != NULL);
++  g_return_if_fail (n_param_values == 2);
++
++  if (G_CCLOSURE_SWAP_DATA (closure))
++    {
++      data1 = closure->data;
++      data2 = g_value_peek_pointer (param_values + 0);
++    }
++  else
++    {
++      data1 = g_value_peek_pointer (param_values + 0);
++      data2 = closure->data;
++    }
++
++  callback = (_GDbusCodegenMarshalBoolean_ObjectFunc)
++    (marshal_data ? marshal_data : cc->callback);
++
++  v_return =
++    callback (data1,
++              g_marshal_value_peek_object (param_values + 1),
++              data2);
++
++  g_value_set_boolean (return_value, v_return);
++}
++
++static void
++_g_dbus_codegen_marshal_BOOLEAN__OBJECT_STRING (
++    GClosure     *closure,
++    GValue       *return_value,
++    unsigned int  n_param_values,
++    const GValue *param_values,
++    void         *invocation_hint G_GNUC_UNUSED,
++    void         *marshal_data)
++{
++  typedef gboolean (*_GDbusCodegenMarshalBoolean_ObjectStringFunc)
++       (void *data1,
++        GDBusMethodInvocation *arg_method_invocation,
++        const gchar *arg_masterPath,
++        void *data2);
++  _GDbusCodegenMarshalBoolean_ObjectStringFunc callback;
++  GCClosure *cc = (GCClosure*) closure;
++  void *data1, *data2;
++  gboolean v_return;
++
++  g_return_if_fail (return_value != NULL);
++  g_return_if_fail (n_param_values == 3);
++
++  if (G_CCLOSURE_SWAP_DATA (closure))
++    {
++      data1 = closure->data;
++      data2 = g_value_peek_pointer (param_values + 0);
++    }
++  else
++    {
++      data1 = g_value_peek_pointer (param_values + 0);
++      data2 = closure->data;
++    }
++
++  callback = (_GDbusCodegenMarshalBoolean_ObjectStringFunc)
++    (marshal_data ? marshal_data : cc->callback);
++
++  v_return =
++    callback (data1,
++              g_marshal_value_peek_object (param_values + 1),
++              g_marshal_value_peek_string (param_values + 2),
++              data2);
++
++  g_value_set_boolean (return_value, v_return);
++}
++
++static void
++_g_dbus_codegen_marshal_BOOLEAN__OBJECT_OBJECT_INT_VARIANT (
++    GClosure     *closure,
++    GValue       *return_value,
++    unsigned int  n_param_values,
++    const GValue *param_values,
++    void         *invocation_hint G_GNUC_UNUSED,
++    void         *marshal_data)
++{
++  typedef gboolean (*_GDbusCodegenMarshalBoolean_ObjectObjectIntVariantFunc)
++       (void *data1,
++        GDBusMethodInvocation *arg_method_invocation,
++        GUnixFDList *arg_fd_list,
++        gint arg_flag,
++        GVariant *arg_token,
++        void *data2);
++  _GDbusCodegenMarshalBoolean_ObjectObjectIntVariantFunc callback;
++  GCClosure *cc = (GCClosure*) closure;
++  void *data1, *data2;
++  gboolean v_return;
++
++  g_return_if_fail (return_value != NULL);
++  g_return_if_fail (n_param_values == 5);
++
++  if (G_CCLOSURE_SWAP_DATA (closure))
++    {
++      data1 = closure->data;
++      data2 = g_value_peek_pointer (param_values + 0);
++    }
++  else
++    {
++      data1 = g_value_peek_pointer (param_values + 0);
++      data2 = closure->data;
++    }
++
++  callback = (_GDbusCodegenMarshalBoolean_ObjectObjectIntVariantFunc)
++    (marshal_data ? marshal_data : cc->callback);
++
++  v_return =
++    callback (data1,
++              g_marshal_value_peek_object (param_values + 1),
++              g_marshal_value_peek_object (param_values + 2),
++              g_marshal_value_peek_int (param_values + 3),
++              g_marshal_value_peek_variant (param_values + 4),
++              data2);
++
++  g_value_set_boolean (return_value, v_return);
++}
++
++static void
++_g_dbus_codegen_marshal_BOOLEAN__OBJECT_INT_INT (
++    GClosure     *closure,
++    GValue       *return_value,
++    unsigned int  n_param_values,
++    const GValue *param_values,
++    void         *invocation_hint G_GNUC_UNUSED,
++    void         *marshal_data)
++{
++  typedef gboolean (*_GDbusCodegenMarshalBoolean_ObjectIntIntFunc)
++       (void *data1,
++        GDBusMethodInvocation *arg_method_invocation,
++        gint arg_flag,
++        gint arg_timeout,
++        void *data2);
++  _GDbusCodegenMarshalBoolean_ObjectIntIntFunc callback;
++  GCClosure *cc = (GCClosure*) closure;
++  void *data1, *data2;
++  gboolean v_return;
++
++  g_return_if_fail (return_value != NULL);
++  g_return_if_fail (n_param_values == 4);
++
++  if (G_CCLOSURE_SWAP_DATA (closure))
++    {
++      data1 = closure->data;
++      data2 = g_value_peek_pointer (param_values + 0);
++    }
++  else
++    {
++      data1 = g_value_peek_pointer (param_values + 0);
++      data2 = closure->data;
++    }
++
++  callback = (_GDbusCodegenMarshalBoolean_ObjectIntIntFunc)
++    (marshal_data ? marshal_data : cc->callback);
++
++  v_return =
++    callback (data1,
++              g_marshal_value_peek_object (param_values + 1),
++              g_marshal_value_peek_int (param_values + 2),
++              g_marshal_value_peek_int (param_values + 3),
++              data2);
++
++  g_value_set_boolean (return_value, v_return);
++}
++
+ /* ------------------------------------------------------------------------
+  * Code for interface org.deepin.dde.Authenticate1.Session
+  * ------------------------------------------------------------------------
+@@ -162,90 +481,14 @@ _g_value_equal (const GValue *a, const GValue *b)
+  * This section contains code for working with the <link linkend="gdbus-interface-org-deepin-dde-Authenticate1-Session.top_of_page">org.deepin.dde.Authenticate1.Session</link> D-Bus interface in C.
+  */
+ 
+-/* ---- Introspection data for org.deepin.dde.Authenticate1.Session ---- */
+-
+-static const _ExtendedGDBusArgInfo _org_deepin_dde_authenticate1_session_method_info_encrypt_key_IN_ARG_encryptType =
+-{
+-  {
+-    -1,
+-    (gchar *) "encryptType",
+-    (gchar *) "i",
+-    NULL
+-  },
+-  FALSE
+-};
+-
+-static const _ExtendedGDBusArgInfo _org_deepin_dde_authenticate1_session_method_info_encrypt_key_IN_ARG_encryptMethod =
+-{
+-  {
+-    -1,
+-    (gchar *) "encryptMethod",
+-    (gchar *) "ai",
+-    NULL
+-  },
+-  FALSE
+-};
+-
+-static const GDBusArgInfo * const _org_deepin_dde_authenticate1_session_method_info_encrypt_key_IN_ARG_pointers[] =
++enum
+ {
+-  &_org_deepin_dde_authenticate1_session_method_info_encrypt_key_IN_ARG_encryptType.parent_struct,
+-  &_org_deepin_dde_authenticate1_session_method_info_encrypt_key_IN_ARG_encryptMethod.parent_struct,
+-  NULL
+-};
+-
+-static const _ExtendedGDBusArgInfo _org_deepin_dde_authenticate1_session_method_info_encrypt_key_OUT_ARG_encType =
+-{
+-  {
+-    -1,
+-    (gchar *) "encType",
+-    (gchar *) "i",
+-    NULL
+-  },
+-  FALSE
++  ORG_DEEPIN_DDE__AUTHENTICATE1_SESSION_STATUS,
+ };
+ 
+-static const _ExtendedGDBusArgInfo _org_deepin_dde_authenticate1_session_method_info_encrypt_key_OUT_ARG_encMethod =
+-{
+-  {
+-    -1,
+-    (gchar *) "encMethod",
+-    (gchar *) "ai",
+-    NULL
+-  },
+-  FALSE
+-};
++static unsigned ORG_DEEPIN_DDE__AUTHENTICATE1_SESSION_SIGNALS[1] = { 0 };
+ 
+-static const _ExtendedGDBusArgInfo _org_deepin_dde_authenticate1_session_method_info_encrypt_key_OUT_ARG_pubKey =
+-{
+-  {
+-    -1,
+-    (gchar *) "pubKey",
+-    (gchar *) "s",
+-    NULL
+-  },
+-  FALSE
+-};
+-
+-static const GDBusArgInfo * const _org_deepin_dde_authenticate1_session_method_info_encrypt_key_OUT_ARG_pointers[] =
+-{
+-  &_org_deepin_dde_authenticate1_session_method_info_encrypt_key_OUT_ARG_encType.parent_struct,
+-  &_org_deepin_dde_authenticate1_session_method_info_encrypt_key_OUT_ARG_encMethod.parent_struct,
+-  &_org_deepin_dde_authenticate1_session_method_info_encrypt_key_OUT_ARG_pubKey.parent_struct,
+-  NULL
+-};
+-
+-static const _ExtendedGDBusMethodInfo _org_deepin_dde_authenticate1_session_method_info_encrypt_key =
+-{
+-  {
+-    -1,
+-    (gchar *) "EncryptKey",
+-    (GDBusArgInfo **) &_org_deepin_dde_authenticate1_session_method_info_encrypt_key_IN_ARG_pointers,
+-    (GDBusArgInfo **) &_org_deepin_dde_authenticate1_session_method_info_encrypt_key_OUT_ARG_pointers,
+-    NULL
+-  },
+-  "handle-encrypt-key",
+-  FALSE
+-};
++/* ---- Introspection data for org.deepin.dde.Authenticate1.Session ---- */
+ 
+ static const _ExtendedGDBusArgInfo _org_deepin_dde_authenticate1_session_method_info_end_IN_ARG_flag =
+ {
+@@ -427,7 +670,7 @@ static const _ExtendedGDBusMethodInfo _org_deepin_dde_authenticate1_session_meth
+   FALSE
+ };
+ 
+-static const _ExtendedGDBusArgInfo _org_deepin_dde_authenticate1_session_method_info_set_token_IN_ARG_flag =
++static const _ExtendedGDBusArgInfo _org_deepin_dde_authenticate1_session_method_info_set_token_by_fd_IN_ARG_flag =
+ {
+   {
+     -1,
+@@ -438,35 +681,35 @@ static const _ExtendedGDBusArgInfo _org_deepin_dde_authenticate1_session_method_
+   FALSE
+ };
+ 
+-static const _ExtendedGDBusArgInfo _org_deepin_dde_authenticate1_session_method_info_set_token_IN_ARG_token =
++static const _ExtendedGDBusArgInfo _org_deepin_dde_authenticate1_session_method_info_set_token_by_fd_IN_ARG_token =
+ {
+   {
+     -1,
+     (gchar *) "token",
+-    (gchar *) "ay",
++    (gchar *) "h",
+     NULL
+   },
+-  TRUE
++  FALSE
+ };
+ 
+-static const GDBusArgInfo * const _org_deepin_dde_authenticate1_session_method_info_set_token_IN_ARG_pointers[] =
++static const GDBusArgInfo * const _org_deepin_dde_authenticate1_session_method_info_set_token_by_fd_IN_ARG_pointers[] =
+ {
+-  &_org_deepin_dde_authenticate1_session_method_info_set_token_IN_ARG_flag.parent_struct,
+-  &_org_deepin_dde_authenticate1_session_method_info_set_token_IN_ARG_token.parent_struct,
++  &_org_deepin_dde_authenticate1_session_method_info_set_token_by_fd_IN_ARG_flag.parent_struct,
++  &_org_deepin_dde_authenticate1_session_method_info_set_token_by_fd_IN_ARG_token.parent_struct,
+   NULL
+ };
+ 
+-static const _ExtendedGDBusMethodInfo _org_deepin_dde_authenticate1_session_method_info_set_token =
++static const _ExtendedGDBusMethodInfo _org_deepin_dde_authenticate1_session_method_info_set_token_by_fd =
+ {
+   {
+     -1,
+-    (gchar *) "SetToken",
+-    (GDBusArgInfo **) &_org_deepin_dde_authenticate1_session_method_info_set_token_IN_ARG_pointers,
++    (gchar *) "SetTokenByFD",
++    (GDBusArgInfo **) &_org_deepin_dde_authenticate1_session_method_info_set_token_by_fd_IN_ARG_pointers,
+     NULL,
+     NULL
+   },
+-  "handle-set-token",
+-  FALSE
++  "handle-set-token-by-fd",
++  TRUE
+ };
+ 
+ static const _ExtendedGDBusArgInfo _org_deepin_dde_authenticate1_session_method_info_start_IN_ARG_flag =
+@@ -528,48 +771,16 @@ static const _ExtendedGDBusMethodInfo _org_deepin_dde_authenticate1_session_meth
+   FALSE
+ };
+ 
+-static const _ExtendedGDBusArgInfo _org_deepin_dde_authenticate1_session_method_info_set_symmetric_key_IN_ARG_key =
+-{
+-  {
+-    -1,
+-    (gchar *) "key",
+-    (gchar *) "ay",
+-    NULL
+-  },
+-  TRUE
+-};
+-
+-static const GDBusArgInfo * const _org_deepin_dde_authenticate1_session_method_info_set_symmetric_key_IN_ARG_pointers[] =
+-{
+-  &_org_deepin_dde_authenticate1_session_method_info_set_symmetric_key_IN_ARG_key.parent_struct,
+-  NULL
+-};
+-
+-static const _ExtendedGDBusMethodInfo _org_deepin_dde_authenticate1_session_method_info_set_symmetric_key =
+-{
+-  {
+-    -1,
+-    (gchar *) "SetSymmetricKey",
+-    (GDBusArgInfo **) &_org_deepin_dde_authenticate1_session_method_info_set_symmetric_key_IN_ARG_pointers,
+-    NULL,
+-    NULL
+-  },
+-  "handle-set-symmetric-key",
+-  FALSE
+-};
+-
+ static const GDBusMethodInfo * const _org_deepin_dde_authenticate1_session_method_info_pointers[] =
+ {
+-  &_org_deepin_dde_authenticate1_session_method_info_encrypt_key.parent_struct,
+   &_org_deepin_dde_authenticate1_session_method_info_end.parent_struct,
+   &_org_deepin_dde_authenticate1_session_method_info_get_result.parent_struct,
+   &_org_deepin_dde_authenticate1_session_method_info_privileges_disable.parent_struct,
+   &_org_deepin_dde_authenticate1_session_method_info_privileges_enable.parent_struct,
+   &_org_deepin_dde_authenticate1_session_method_info_quit.parent_struct,
+   &_org_deepin_dde_authenticate1_session_method_info_set_quit_flag.parent_struct,
+-  &_org_deepin_dde_authenticate1_session_method_info_set_token.parent_struct,
++  &_org_deepin_dde_authenticate1_session_method_info_set_token_by_fd.parent_struct,
+   &_org_deepin_dde_authenticate1_session_method_info_start.parent_struct,
+-  &_org_deepin_dde_authenticate1_session_method_info_set_symmetric_key.parent_struct,
+   NULL
+ };
+ 
+@@ -641,7 +852,8 @@ static const _ExtendedGDBusPropertyInfo _org_deepin_dde_authenticate1_session_pr
+     NULL
+   },
+   "is-mfa",
+-  FALSE
++  FALSE,
++  TRUE
+ };
+ 
+ static const _ExtendedGDBusPropertyInfo _org_deepin_dde_authenticate1_session_property_info_prompt =
+@@ -654,7 +866,8 @@ static const _ExtendedGDBusPropertyInfo _org_deepin_dde_authenticate1_session_pr
+     NULL
+   },
+   "prompt",
+-  FALSE
++  FALSE,
++  TRUE
+ };
+ 
+ static const _ExtendedGDBusPropertyInfo _org_deepin_dde_authenticate1_session_property_info_factors_info =
+@@ -667,7 +880,8 @@ static const _ExtendedGDBusPropertyInfo _org_deepin_dde_authenticate1_session_pr
+     NULL
+   },
+   "factors-info",
+-  FALSE
++  FALSE,
++  TRUE
+ };
+ 
+ static const _ExtendedGDBusPropertyInfo _org_deepin_dde_authenticate1_session_property_info_username =
+@@ -680,7 +894,8 @@ static const _ExtendedGDBusPropertyInfo _org_deepin_dde_authenticate1_session_pr
+     NULL
+   },
+   "username",
+-  FALSE
++  FALSE,
++  TRUE
+ };
+ 
+ static const _ExtendedGDBusPropertyInfo _org_deepin_dde_authenticate1_session_property_info_pinlen =
+@@ -693,7 +908,8 @@ static const _ExtendedGDBusPropertyInfo _org_deepin_dde_authenticate1_session_pr
+     NULL
+   },
+   "pinlen",
+-  FALSE
++  FALSE,
++  TRUE
+ };
+ 
+ static const _ExtendedGDBusPropertyInfo _org_deepin_dde_authenticate1_session_property_info_prg_path =
+@@ -706,7 +922,8 @@ static const _ExtendedGDBusPropertyInfo _org_deepin_dde_authenticate1_session_pr
+     NULL
+   },
+   "prg-path",
+-  FALSE
++  FALSE,
++  TRUE
+ };
+ 
+ static const GDBusPropertyInfo * const _org_deepin_dde_authenticate1_session_property_info_pointers[] =
+@@ -730,7 +947,7 @@ static const _ExtendedGDBusInterfaceInfo _org_deepin_dde_authenticate1_session_i
+     (GDBusPropertyInfo **) &_org_deepin_dde_authenticate1_session_property_info_pointers,
+     NULL
+   },
+-  "org-deepin-dde-authenticate1-session",
++  "authenticate1-session",
+ };
+ 
+ 
+@@ -770,6 +987,123 @@ org_deepin_dde_authenticate1_session_override_properties (GObjectClass *klass, g
+ }
+ 
+ 
++inline static void
++org_deepin_dde_authenticate1_session_signal_marshal_status (
++    GClosure     *closure,
++    GValue       *return_value,
++    unsigned int  n_param_values,
++    const GValue *param_values,
++    void         *invocation_hint,
++    void         *marshal_data)
++{
++  _g_dbus_codegen_marshal_VOID__INT_INT_STRING (closure,
++    return_value, n_param_values, param_values, invocation_hint, marshal_data);
++}
++
++inline static void
++org_deepin_dde_authenticate1_session_method_marshal_end (
++    GClosure     *closure,
++    GValue       *return_value,
++    unsigned int  n_param_values,
++    const GValue *param_values,
++    void         *invocation_hint,
++    void         *marshal_data)
++{
++  _g_dbus_codegen_marshal_BOOLEAN__OBJECT_INT (closure,
++    return_value, n_param_values, param_values, invocation_hint, marshal_data);
++}
++
++inline static void
++org_deepin_dde_authenticate1_session_method_marshal_get_result (
++    GClosure     *closure,
++    GValue       *return_value,
++    unsigned int  n_param_values,
++    const GValue *param_values,
++    void         *invocation_hint,
++    void         *marshal_data)
++{
++  _g_dbus_codegen_marshal_BOOLEAN__OBJECT (closure,
++    return_value, n_param_values, param_values, invocation_hint, marshal_data);
++}
++
++inline static void
++org_deepin_dde_authenticate1_session_method_marshal_privileges_disable (
++    GClosure     *closure,
++    GValue       *return_value,
++    unsigned int  n_param_values,
++    const GValue *param_values,
++    void         *invocation_hint,
++    void         *marshal_data)
++{
++  _g_dbus_codegen_marshal_BOOLEAN__OBJECT (closure,
++    return_value, n_param_values, param_values, invocation_hint, marshal_data);
++}
++
++inline static void
++org_deepin_dde_authenticate1_session_method_marshal_privileges_enable (
++    GClosure     *closure,
++    GValue       *return_value,
++    unsigned int  n_param_values,
++    const GValue *param_values,
++    void         *invocation_hint,
++    void         *marshal_data)
++{
++  _g_dbus_codegen_marshal_BOOLEAN__OBJECT_STRING (closure,
++    return_value, n_param_values, param_values, invocation_hint, marshal_data);
++}
++
++inline static void
++org_deepin_dde_authenticate1_session_method_marshal_quit (
++    GClosure     *closure,
++    GValue       *return_value,
++    unsigned int  n_param_values,
++    const GValue *param_values,
++    void         *invocation_hint,
++    void         *marshal_data)
++{
++  _g_dbus_codegen_marshal_BOOLEAN__OBJECT (closure,
++    return_value, n_param_values, param_values, invocation_hint, marshal_data);
++}
++
++inline static void
++org_deepin_dde_authenticate1_session_method_marshal_set_quit_flag (
++    GClosure     *closure,
++    GValue       *return_value,
++    unsigned int  n_param_values,
++    const GValue *param_values,
++    void         *invocation_hint,
++    void         *marshal_data)
++{
++  _g_dbus_codegen_marshal_BOOLEAN__OBJECT_INT (closure,
++    return_value, n_param_values, param_values, invocation_hint, marshal_data);
++}
++
++inline static void
++org_deepin_dde_authenticate1_session_method_marshal_set_token_by_fd (
++    GClosure     *closure,
++    GValue       *return_value,
++    unsigned int  n_param_values,
++    const GValue *param_values,
++    void         *invocation_hint,
++    void         *marshal_data)
++{
++  _g_dbus_codegen_marshal_BOOLEAN__OBJECT_OBJECT_INT_VARIANT (closure,
++    return_value, n_param_values, param_values, invocation_hint, marshal_data);
++}
++
++inline static void
++org_deepin_dde_authenticate1_session_method_marshal_start (
++    GClosure     *closure,
++    GValue       *return_value,
++    unsigned int  n_param_values,
++    const GValue *param_values,
++    void         *invocation_hint,
++    void         *marshal_data)
++{
++  _g_dbus_codegen_marshal_BOOLEAN__OBJECT_INT_INT (closure,
++    return_value, n_param_values, param_values, invocation_hint, marshal_data);
++}
++
+ 
+ /**
+  * OrgDeepinDdeAuthenticate1Session:
+@@ -780,15 +1114,13 @@ org_deepin_dde_authenticate1_session_override_properties (GObjectClass *klass, g
+ /**
+  * OrgDeepinDdeAuthenticate1SessionIface:
+  * @parent_iface: The parent interface.
+- * @handle_encrypt_key: Handler for the #OrgDeepinDdeAuthenticate1Session::handle-encrypt-key signal.
+  * @handle_end: Handler for the #OrgDeepinDdeAuthenticate1Session::handle-end signal.
+  * @handle_get_result: Handler for the #OrgDeepinDdeAuthenticate1Session::handle-get-result signal.
+  * @handle_privileges_disable: Handler for the #OrgDeepinDdeAuthenticate1Session::handle-privileges-disable signal.
+  * @handle_privileges_enable: Handler for the #OrgDeepinDdeAuthenticate1Session::handle-privileges-enable signal.
+  * @handle_quit: Handler for the #OrgDeepinDdeAuthenticate1Session::handle-quit signal.
+  * @handle_set_quit_flag: Handler for the #OrgDeepinDdeAuthenticate1Session::handle-set-quit-flag signal.
+- * @handle_set_symmetric_key: Handler for the #OrgDeepinDdeAuthenticate1Session::handle-set-symmetric-key signal.
+- * @handle_set_token: Handler for the #OrgDeepinDdeAuthenticate1Session::handle-set-token signal.
++ * @handle_set_token_by_fd: Handler for the #OrgDeepinDdeAuthenticate1Session::handle-set-token-by-fd signal.
+  * @handle_start: Handler for the #OrgDeepinDdeAuthenticate1Session::handle-start signal.
+  * @get_factors_info: Getter for the #OrgDeepinDdeAuthenticate1Session:factors-info property.
+  * @get_is_mfa: Getter for the #OrgDeepinDdeAuthenticate1Session:is-mfa property.
+@@ -808,30 +1140,6 @@ static void
+ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1SessionIface *iface)
+ {
+   /* GObject signals for incoming D-Bus method calls: */
+-  /**
+-   * OrgDeepinDdeAuthenticate1Session::handle-encrypt-key:
+-   * @object: A #OrgDeepinDdeAuthenticate1Session.
+-   * @invocation: A #GDBusMethodInvocation.
+-   * @arg_encryptType: Argument passed by remote caller.
+-   * @arg_encryptMethod: Argument passed by remote caller.
+-   *
+-   * Signal emitted when a remote caller is invoking the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.EncryptKey">EncryptKey()</link> D-Bus method.
+-   *
+-   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_encrypt_key() or e.g. g_dbus_method_invocation_return_error() on it) and no order signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
+-   *
+-   * Returns: %TRUE if the invocation was handled, %FALSE to let other signal handlers run.
+-   */
+-  g_signal_new ("handle-encrypt-key",
+-    G_TYPE_FROM_INTERFACE (iface),
+-    G_SIGNAL_RUN_LAST,
+-    G_STRUCT_OFFSET (OrgDeepinDdeAuthenticate1SessionIface, handle_encrypt_key),
+-    g_signal_accumulator_true_handled,
+-    NULL,
+-    g_cclosure_marshal_generic,
+-    G_TYPE_BOOLEAN,
+-    3,
+-    G_TYPE_DBUS_METHOD_INVOCATION, G_TYPE_INT, G_TYPE_VARIANT);
+-
+   /**
+    * OrgDeepinDdeAuthenticate1Session::handle-end:
+    * @object: A #OrgDeepinDdeAuthenticate1Session.
+@@ -840,9 +1148,9 @@ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1Sess
+    *
+    * Signal emitted when a remote caller is invoking the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.End">End()</link> D-Bus method.
+    *
+-   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_end() or e.g. g_dbus_method_invocation_return_error() on it) and no order signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
++   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_end() or e.g. g_dbus_method_invocation_return_error() on it) and no other signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
+    *
+-   * Returns: %TRUE if the invocation was handled, %FALSE to let other signal handlers run.
++   * Returns: %G_DBUS_METHOD_INVOCATION_HANDLED or %TRUE if the invocation was handled, %G_DBUS_METHOD_INVOCATION_UNHANDLED or %FALSE to let other signal handlers run.
+    */
+   g_signal_new ("handle-end",
+     G_TYPE_FROM_INTERFACE (iface),
+@@ -850,7 +1158,7 @@ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1Sess
+     G_STRUCT_OFFSET (OrgDeepinDdeAuthenticate1SessionIface, handle_end),
+     g_signal_accumulator_true_handled,
+     NULL,
+-    g_cclosure_marshal_generic,
++      org_deepin_dde_authenticate1_session_method_marshal_end,
+     G_TYPE_BOOLEAN,
+     2,
+     G_TYPE_DBUS_METHOD_INVOCATION, G_TYPE_INT);
+@@ -862,9 +1170,9 @@ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1Sess
+    *
+    * Signal emitted when a remote caller is invoking the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.GetResult">GetResult()</link> D-Bus method.
+    *
+-   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_get_result() or e.g. g_dbus_method_invocation_return_error() on it) and no order signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
++   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_get_result() or e.g. g_dbus_method_invocation_return_error() on it) and no other signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
+    *
+-   * Returns: %TRUE if the invocation was handled, %FALSE to let other signal handlers run.
++   * Returns: %G_DBUS_METHOD_INVOCATION_HANDLED or %TRUE if the invocation was handled, %G_DBUS_METHOD_INVOCATION_UNHANDLED or %FALSE to let other signal handlers run.
+    */
+   g_signal_new ("handle-get-result",
+     G_TYPE_FROM_INTERFACE (iface),
+@@ -872,7 +1180,7 @@ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1Sess
+     G_STRUCT_OFFSET (OrgDeepinDdeAuthenticate1SessionIface, handle_get_result),
+     g_signal_accumulator_true_handled,
+     NULL,
+-    g_cclosure_marshal_generic,
++      org_deepin_dde_authenticate1_session_method_marshal_get_result,
+     G_TYPE_BOOLEAN,
+     1,
+     G_TYPE_DBUS_METHOD_INVOCATION);
+@@ -884,9 +1192,9 @@ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1Sess
+    *
+    * Signal emitted when a remote caller is invoking the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.PrivilegesDisable">PrivilegesDisable()</link> D-Bus method.
+    *
+-   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_privileges_disable() or e.g. g_dbus_method_invocation_return_error() on it) and no order signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
++   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_privileges_disable() or e.g. g_dbus_method_invocation_return_error() on it) and no other signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
+    *
+-   * Returns: %TRUE if the invocation was handled, %FALSE to let other signal handlers run.
++   * Returns: %G_DBUS_METHOD_INVOCATION_HANDLED or %TRUE if the invocation was handled, %G_DBUS_METHOD_INVOCATION_UNHANDLED or %FALSE to let other signal handlers run.
+    */
+   g_signal_new ("handle-privileges-disable",
+     G_TYPE_FROM_INTERFACE (iface),
+@@ -894,7 +1202,7 @@ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1Sess
+     G_STRUCT_OFFSET (OrgDeepinDdeAuthenticate1SessionIface, handle_privileges_disable),
+     g_signal_accumulator_true_handled,
+     NULL,
+-    g_cclosure_marshal_generic,
++      org_deepin_dde_authenticate1_session_method_marshal_privileges_disable,
+     G_TYPE_BOOLEAN,
+     1,
+     G_TYPE_DBUS_METHOD_INVOCATION);
+@@ -907,9 +1215,9 @@ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1Sess
+    *
+    * Signal emitted when a remote caller is invoking the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.PrivilegesEnable">PrivilegesEnable()</link> D-Bus method.
+    *
+-   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_privileges_enable() or e.g. g_dbus_method_invocation_return_error() on it) and no order signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
++   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_privileges_enable() or e.g. g_dbus_method_invocation_return_error() on it) and no other signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
+    *
+-   * Returns: %TRUE if the invocation was handled, %FALSE to let other signal handlers run.
++   * Returns: %G_DBUS_METHOD_INVOCATION_HANDLED or %TRUE if the invocation was handled, %G_DBUS_METHOD_INVOCATION_UNHANDLED or %FALSE to let other signal handlers run.
+    */
+   g_signal_new ("handle-privileges-enable",
+     G_TYPE_FROM_INTERFACE (iface),
+@@ -917,7 +1225,7 @@ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1Sess
+     G_STRUCT_OFFSET (OrgDeepinDdeAuthenticate1SessionIface, handle_privileges_enable),
+     g_signal_accumulator_true_handled,
+     NULL,
+-    g_cclosure_marshal_generic,
++      org_deepin_dde_authenticate1_session_method_marshal_privileges_enable,
+     G_TYPE_BOOLEAN,
+     2,
+     G_TYPE_DBUS_METHOD_INVOCATION, G_TYPE_STRING);
+@@ -929,9 +1237,9 @@ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1Sess
+    *
+    * Signal emitted when a remote caller is invoking the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.Quit">Quit()</link> D-Bus method.
+    *
+-   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_quit() or e.g. g_dbus_method_invocation_return_error() on it) and no order signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
++   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_quit() or e.g. g_dbus_method_invocation_return_error() on it) and no other signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
+    *
+-   * Returns: %TRUE if the invocation was handled, %FALSE to let other signal handlers run.
++   * Returns: %G_DBUS_METHOD_INVOCATION_HANDLED or %TRUE if the invocation was handled, %G_DBUS_METHOD_INVOCATION_UNHANDLED or %FALSE to let other signal handlers run.
+    */
+   g_signal_new ("handle-quit",
+     G_TYPE_FROM_INTERFACE (iface),
+@@ -939,7 +1247,7 @@ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1Sess
+     G_STRUCT_OFFSET (OrgDeepinDdeAuthenticate1SessionIface, handle_quit),
+     g_signal_accumulator_true_handled,
+     NULL,
+-    g_cclosure_marshal_generic,
++      org_deepin_dde_authenticate1_session_method_marshal_quit,
+     G_TYPE_BOOLEAN,
+     1,
+     G_TYPE_DBUS_METHOD_INVOCATION);
+@@ -952,9 +1260,9 @@ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1Sess
+    *
+    * Signal emitted when a remote caller is invoking the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.SetQuitFlag">SetQuitFlag()</link> D-Bus method.
+    *
+-   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_set_quit_flag() or e.g. g_dbus_method_invocation_return_error() on it) and no order signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
++   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_set_quit_flag() or e.g. g_dbus_method_invocation_return_error() on it) and no other signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
+    *
+-   * Returns: %TRUE if the invocation was handled, %FALSE to let other signal handlers run.
++   * Returns: %G_DBUS_METHOD_INVOCATION_HANDLED or %TRUE if the invocation was handled, %G_DBUS_METHOD_INVOCATION_UNHANDLED or %FALSE to let other signal handlers run.
+    */
+   g_signal_new ("handle-set-quit-flag",
+     G_TYPE_FROM_INTERFACE (iface),
+@@ -962,34 +1270,35 @@ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1Sess
+     G_STRUCT_OFFSET (OrgDeepinDdeAuthenticate1SessionIface, handle_set_quit_flag),
+     g_signal_accumulator_true_handled,
+     NULL,
+-    g_cclosure_marshal_generic,
++      org_deepin_dde_authenticate1_session_method_marshal_set_quit_flag,
+     G_TYPE_BOOLEAN,
+     2,
+     G_TYPE_DBUS_METHOD_INVOCATION, G_TYPE_INT);
+ 
+   /**
+-   * OrgDeepinDdeAuthenticate1Session::handle-set-token:
++   * OrgDeepinDdeAuthenticate1Session::handle-set-token-by-fd:
+    * @object: A #OrgDeepinDdeAuthenticate1Session.
+    * @invocation: A #GDBusMethodInvocation.
++   * @fd_list: (nullable): A #GUnixFDList or %NULL.
+    * @arg_flag: Argument passed by remote caller.
+    * @arg_token: Argument passed by remote caller.
+    *
+-   * Signal emitted when a remote caller is invoking the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.SetToken">SetToken()</link> D-Bus method.
++   * Signal emitted when a remote caller is invoking the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.SetTokenByFD">SetTokenByFD()</link> D-Bus method.
+    *
+-   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_set_token() or e.g. g_dbus_method_invocation_return_error() on it) and no order signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
++   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_set_token_by_fd() or e.g. g_dbus_method_invocation_return_error() on it) and no other signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
+    *
+-   * Returns: %TRUE if the invocation was handled, %FALSE to let other signal handlers run.
++   * Returns: %G_DBUS_METHOD_INVOCATION_HANDLED or %TRUE if the invocation was handled, %G_DBUS_METHOD_INVOCATION_UNHANDLED or %FALSE to let other signal handlers run.
+    */
+-  g_signal_new ("handle-set-token",
++  g_signal_new ("handle-set-token-by-fd",
+     G_TYPE_FROM_INTERFACE (iface),
+     G_SIGNAL_RUN_LAST,
+-    G_STRUCT_OFFSET (OrgDeepinDdeAuthenticate1SessionIface, handle_set_token),
++    G_STRUCT_OFFSET (OrgDeepinDdeAuthenticate1SessionIface, handle_set_token_by_fd),
+     g_signal_accumulator_true_handled,
+     NULL,
+-    g_cclosure_marshal_generic,
++      org_deepin_dde_authenticate1_session_method_marshal_set_token_by_fd,
+     G_TYPE_BOOLEAN,
+-    3,
+-    G_TYPE_DBUS_METHOD_INVOCATION, G_TYPE_INT, G_TYPE_VARIANT);
++    4,
++    G_TYPE_DBUS_METHOD_INVOCATION, G_TYPE_UNIX_FD_LIST, G_TYPE_INT, G_TYPE_VARIANT);
+ 
+   /**
+    * OrgDeepinDdeAuthenticate1Session::handle-start:
+@@ -1000,9 +1309,9 @@ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1Sess
+    *
+    * Signal emitted when a remote caller is invoking the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.Start">Start()</link> D-Bus method.
+    *
+-   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_start() or e.g. g_dbus_method_invocation_return_error() on it) and no order signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
++   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_start() or e.g. g_dbus_method_invocation_return_error() on it) and no other signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
+    *
+-   * Returns: %TRUE if the invocation was handled, %FALSE to let other signal handlers run.
++   * Returns: %G_DBUS_METHOD_INVOCATION_HANDLED or %TRUE if the invocation was handled, %G_DBUS_METHOD_INVOCATION_UNHANDLED or %FALSE to let other signal handlers run.
+    */
+   g_signal_new ("handle-start",
+     G_TYPE_FROM_INTERFACE (iface),
+@@ -1010,34 +1319,11 @@ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1Sess
+     G_STRUCT_OFFSET (OrgDeepinDdeAuthenticate1SessionIface, handle_start),
+     g_signal_accumulator_true_handled,
+     NULL,
+-    g_cclosure_marshal_generic,
++      org_deepin_dde_authenticate1_session_method_marshal_start,
+     G_TYPE_BOOLEAN,
+     3,
+     G_TYPE_DBUS_METHOD_INVOCATION, G_TYPE_INT, G_TYPE_INT);
+ 
+-  /**
+-   * OrgDeepinDdeAuthenticate1Session::handle-set-symmetric-key:
+-   * @object: A #OrgDeepinDdeAuthenticate1Session.
+-   * @invocation: A #GDBusMethodInvocation.
+-   * @arg_key: Argument passed by remote caller.
+-   *
+-   * Signal emitted when a remote caller is invoking the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.SetSymmetricKey">SetSymmetricKey()</link> D-Bus method.
+-   *
+-   * If a signal handler returns %TRUE, it means the signal handler will handle the invocation (e.g. take a reference to @invocation and eventually call org_deepin_dde_authenticate1_session_complete_set_symmetric_key() or e.g. g_dbus_method_invocation_return_error() on it) and no order signal handlers will run. If no signal handler handles the invocation, the %G_DBUS_ERROR_UNKNOWN_METHOD error is returned.
+-   *
+-   * Returns: %TRUE if the invocation was handled, %FALSE to let other signal handlers run.
+-   */
+-  g_signal_new ("handle-set-symmetric-key",
+-    G_TYPE_FROM_INTERFACE (iface),
+-    G_SIGNAL_RUN_LAST,
+-    G_STRUCT_OFFSET (OrgDeepinDdeAuthenticate1SessionIface, handle_set_symmetric_key),
+-    g_signal_accumulator_true_handled,
+-    NULL,
+-    g_cclosure_marshal_generic,
+-    G_TYPE_BOOLEAN,
+-    2,
+-    G_TYPE_DBUS_METHOD_INVOCATION, G_TYPE_VARIANT);
+-
+   /* GObject signals for received D-Bus signals: */
+   /**
+    * OrgDeepinDdeAuthenticate1Session::status:
+@@ -1050,15 +1336,16 @@ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1Sess
+    *
+    * On the service-side, this signal can be used with e.g. g_signal_emit_by_name() to make the object emit the D-Bus signal.
+    */
+-  g_signal_new ("status",
+-    G_TYPE_FROM_INTERFACE (iface),
+-    G_SIGNAL_RUN_LAST,
+-    G_STRUCT_OFFSET (OrgDeepinDdeAuthenticate1SessionIface, status),
+-    NULL,
+-    NULL,
+-    g_cclosure_marshal_generic,
+-    G_TYPE_NONE,
+-    3, G_TYPE_INT, G_TYPE_INT, G_TYPE_STRING);
++  ORG_DEEPIN_DDE__AUTHENTICATE1_SESSION_SIGNALS[ORG_DEEPIN_DDE__AUTHENTICATE1_SESSION_STATUS] =
++    g_signal_new ("status",
++      G_TYPE_FROM_INTERFACE (iface),
++      G_SIGNAL_RUN_LAST,
++      G_STRUCT_OFFSET (OrgDeepinDdeAuthenticate1SessionIface, status),
++      NULL,
++      NULL,
++      org_deepin_dde_authenticate1_session_signal_marshal_status,
++      G_TYPE_NONE,
++      3, G_TYPE_INT, G_TYPE_INT, G_TYPE_STRING);
+ 
+   /* GObject properties for D-Bus properties: */
+   /**
+@@ -1130,6 +1417,8 @@ org_deepin_dde_authenticate1_session_default_init (OrgDeepinDdeAuthenticate1Sess
+ gboolean 
+ org_deepin_dde_authenticate1_session_get_is_mfa (OrgDeepinDdeAuthenticate1Session *object)
+ {
++  g_return_val_if_fail (ORG_DEEPIN_DDE_IS_AUTHENTICATE1_SESSION (object), FALSE);
++
+   return ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_GET_IFACE (object)->get_is_mfa (object);
+ }
+ 
+@@ -1156,13 +1445,15 @@ org_deepin_dde_authenticate1_session_set_is_mfa (OrgDeepinDdeAuthenticate1Sessio
+  *
+  * Since this D-Bus property is readable, it is meaningful to use this function on both the client- and service-side.
+  *
+- * <warning>The returned value is only valid until the property changes so on the client-side it is only safe to use this function on the thread where @object was constructed. Use org_deepin_dde_authenticate1_session_dup_prompt() if on another thread.</warning>
++ * The returned value is only valid until the property changes so on the client-side it is only safe to use this function on the thread where @object was constructed. Use org_deepin_dde_authenticate1_session_dup_prompt() if on another thread.
+  *
+- * Returns: (transfer none): The property value or %NULL if the property is not set. Do not free the returned value, it belongs to @object.
++ * Returns: (transfer none) (nullable): The property value or %NULL if the property is not set. Do not free the returned value, it belongs to @object.
+  */
+ const gchar *
+ org_deepin_dde_authenticate1_session_get_prompt (OrgDeepinDdeAuthenticate1Session *object)
+ {
++  g_return_val_if_fail (ORG_DEEPIN_DDE_IS_AUTHENTICATE1_SESSION (object), NULL);
++
+   return ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_GET_IFACE (object)->get_prompt (object);
+ }
+ 
+@@ -1174,7 +1465,7 @@ org_deepin_dde_authenticate1_session_get_prompt (OrgDeepinDdeAuthenticate1Sessio
+  *
+  * Since this D-Bus property is readable, it is meaningful to use this function on both the client- and service-side.
+  *
+- * Returns: (transfer full): The property value or %NULL if the property is not set. The returned value should be freed with g_free().
++ * Returns: (transfer full) (nullable): The property value or %NULL if the property is not set. The returned value should be freed with g_free().
+  */
+ gchar *
+ org_deepin_dde_authenticate1_session_dup_prompt (OrgDeepinDdeAuthenticate1Session *object)
+@@ -1207,13 +1498,15 @@ org_deepin_dde_authenticate1_session_set_prompt (OrgDeepinDdeAuthenticate1Sessio
+  *
+  * Since this D-Bus property is readable, it is meaningful to use this function on both the client- and service-side.
+  *
+- * <warning>The returned value is only valid until the property changes so on the client-side it is only safe to use this function on the thread where @object was constructed. Use org_deepin_dde_authenticate1_session_dup_factors_info() if on another thread.</warning>
++ * The returned value is only valid until the property changes so on the client-side it is only safe to use this function on the thread where @object was constructed. Use org_deepin_dde_authenticate1_session_dup_factors_info() if on another thread.
+  *
+- * Returns: (transfer none): The property value or %NULL if the property is not set. Do not free the returned value, it belongs to @object.
++ * Returns: (transfer none) (nullable): The property value or %NULL if the property is not set. Do not free the returned value, it belongs to @object.
+  */
+ GVariant *
+ org_deepin_dde_authenticate1_session_get_factors_info (OrgDeepinDdeAuthenticate1Session *object)
+ {
++  g_return_val_if_fail (ORG_DEEPIN_DDE_IS_AUTHENTICATE1_SESSION (object), NULL);
++
+   return ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_GET_IFACE (object)->get_factors_info (object);
+ }
+ 
+@@ -1225,7 +1518,7 @@ org_deepin_dde_authenticate1_session_get_factors_info (OrgDeepinDdeAuthenticate1
+  *
+  * Since this D-Bus property is readable, it is meaningful to use this function on both the client- and service-side.
+  *
+- * Returns: (transfer full): The property value or %NULL if the property is not set. The returned value should be freed with g_variant_unref().
++ * Returns: (transfer full) (nullable): The property value or %NULL if the property is not set. The returned value should be freed with g_variant_unref().
+  */
+ GVariant *
+ org_deepin_dde_authenticate1_session_dup_factors_info (OrgDeepinDdeAuthenticate1Session *object)
+@@ -1258,13 +1551,15 @@ org_deepin_dde_authenticate1_session_set_factors_info (OrgDeepinDdeAuthenticate1
+  *
+  * Since this D-Bus property is readable, it is meaningful to use this function on both the client- and service-side.
+  *
+- * <warning>The returned value is only valid until the property changes so on the client-side it is only safe to use this function on the thread where @object was constructed. Use org_deepin_dde_authenticate1_session_dup_username() if on another thread.</warning>
++ * The returned value is only valid until the property changes so on the client-side it is only safe to use this function on the thread where @object was constructed. Use org_deepin_dde_authenticate1_session_dup_username() if on another thread.
+  *
+- * Returns: (transfer none): The property value or %NULL if the property is not set. Do not free the returned value, it belongs to @object.
++ * Returns: (transfer none) (nullable): The property value or %NULL if the property is not set. Do not free the returned value, it belongs to @object.
+  */
+ const gchar *
+ org_deepin_dde_authenticate1_session_get_username (OrgDeepinDdeAuthenticate1Session *object)
+ {
++  g_return_val_if_fail (ORG_DEEPIN_DDE_IS_AUTHENTICATE1_SESSION (object), NULL);
++
+   return ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_GET_IFACE (object)->get_username (object);
+ }
+ 
+@@ -1276,7 +1571,7 @@ org_deepin_dde_authenticate1_session_get_username (OrgDeepinDdeAuthenticate1Sess
+  *
+  * Since this D-Bus property is readable, it is meaningful to use this function on both the client- and service-side.
+  *
+- * Returns: (transfer full): The property value or %NULL if the property is not set. The returned value should be freed with g_free().
++ * Returns: (transfer full) (nullable): The property value or %NULL if the property is not set. The returned value should be freed with g_free().
+  */
+ gchar *
+ org_deepin_dde_authenticate1_session_dup_username (OrgDeepinDdeAuthenticate1Session *object)
+@@ -1314,6 +1609,8 @@ org_deepin_dde_authenticate1_session_set_username (OrgDeepinDdeAuthenticate1Sess
+ gint 
+ org_deepin_dde_authenticate1_session_get_pinlen (OrgDeepinDdeAuthenticate1Session *object)
+ {
++  g_return_val_if_fail (ORG_DEEPIN_DDE_IS_AUTHENTICATE1_SESSION (object), 0);
++
+   return ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_GET_IFACE (object)->get_pinlen (object);
+ }
+ 
+@@ -1340,13 +1637,15 @@ org_deepin_dde_authenticate1_session_set_pinlen (OrgDeepinDdeAuthenticate1Sessio
+  *
+  * Since this D-Bus property is readable, it is meaningful to use this function on both the client- and service-side.
+  *
+- * <warning>The returned value is only valid until the property changes so on the client-side it is only safe to use this function on the thread where @object was constructed. Use org_deepin_dde_authenticate1_session_dup_prg_path() if on another thread.</warning>
++ * The returned value is only valid until the property changes so on the client-side it is only safe to use this function on the thread where @object was constructed. Use org_deepin_dde_authenticate1_session_dup_prg_path() if on another thread.
+  *
+- * Returns: (transfer none): The property value or %NULL if the property is not set. Do not free the returned value, it belongs to @object.
++ * Returns: (transfer none) (nullable): The property value or %NULL if the property is not set. Do not free the returned value, it belongs to @object.
+  */
+ const gchar *
+ org_deepin_dde_authenticate1_session_get_prg_path (OrgDeepinDdeAuthenticate1Session *object)
+ {
++  g_return_val_if_fail (ORG_DEEPIN_DDE_IS_AUTHENTICATE1_SESSION (object), NULL);
++
+   return ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_GET_IFACE (object)->get_prg_path (object);
+ }
+ 
+@@ -1358,7 +1657,7 @@ org_deepin_dde_authenticate1_session_get_prg_path (OrgDeepinDdeAuthenticate1Sess
+  *
+  * Since this D-Bus property is readable, it is meaningful to use this function on both the client- and service-side.
+  *
+- * Returns: (transfer full): The property value or %NULL if the property is not set. The returned value should be freed with g_free().
++ * Returns: (transfer full) (nullable): The property value or %NULL if the property is not set. The returned value should be freed with g_free().
+  */
+ gchar *
+ org_deepin_dde_authenticate1_session_dup_prg_path (OrgDeepinDdeAuthenticate1Session *object)
+@@ -1399,129 +1698,7 @@ org_deepin_dde_authenticate1_session_emit_status (
+     gint arg_status,
+     const gchar *arg_msg)
+ {
+-  g_signal_emit_by_name (object, "status", arg_flag, arg_status, arg_msg);
+-}
+-
+-/**
+- * org_deepin_dde_authenticate1_session_call_encrypt_key:
+- * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+- * @arg_encryptType: Argument to pass with the method invocation.
+- * @arg_encryptMethod: Argument to pass with the method invocation.
+- * @cancellable: (nullable): A #GCancellable or %NULL.
+- * @callback: A #GAsyncReadyCallback to call when the request is satisfied or %NULL.
+- * @user_data: User data to pass to @callback.
+- *
+- * Asynchronously invokes the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.EncryptKey">EncryptKey()</link> D-Bus method on @proxy.
+- * When the operation is finished, @callback will be invoked in the <link linkend="g-main-context-push-thread-default">thread-default main loop</link> of the thread you are calling this method from.
+- * You can then call org_deepin_dde_authenticate1_session_call_encrypt_key_finish() to get the result of the operation.
+- *
+- * See org_deepin_dde_authenticate1_session_call_encrypt_key_sync() for the synchronous, blocking version of this method.
+- */
+-void
+-org_deepin_dde_authenticate1_session_call_encrypt_key (
+-    OrgDeepinDdeAuthenticate1Session *proxy,
+-    gint arg_encryptType,
+-    GVariant *arg_encryptMethod,
+-    GCancellable *cancellable,
+-    GAsyncReadyCallback callback,
+-    gpointer user_data)
+-{
+-  g_dbus_proxy_call (G_DBUS_PROXY (proxy),
+-    "EncryptKey",
+-    g_variant_new ("(i@ai)",
+-                   arg_encryptType,
+-                   arg_encryptMethod),
+-    G_DBUS_CALL_FLAGS_NONE,
+-    -1,
+-    cancellable,
+-    callback,
+-    user_data);
+-}
+-
+-/**
+- * org_deepin_dde_authenticate1_session_call_encrypt_key_finish:
+- * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+- * @out_encType: (out): Return location for return parameter or %NULL to ignore.
+- * @out_encMethod: (out): Return location for return parameter or %NULL to ignore.
+- * @out_pubKey: (out): Return location for return parameter or %NULL to ignore.
+- * @res: The #GAsyncResult obtained from the #GAsyncReadyCallback passed to org_deepin_dde_authenticate1_session_call_encrypt_key().
+- * @error: Return location for error or %NULL.
+- *
+- * Finishes an operation started with org_deepin_dde_authenticate1_session_call_encrypt_key().
+- *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
+- */
+-gboolean
+-org_deepin_dde_authenticate1_session_call_encrypt_key_finish (
+-    OrgDeepinDdeAuthenticate1Session *proxy,
+-    gint *out_encType,
+-    GVariant **out_encMethod,
+-    gchar **out_pubKey,
+-    GAsyncResult *res,
+-    GError **error)
+-{
+-  GVariant *_ret;
+-  _ret = g_dbus_proxy_call_finish (G_DBUS_PROXY (proxy), res, error);
+-  if (_ret == NULL)
+-    goto _out;
+-  g_variant_get (_ret,
+-                 "(i@ais)",
+-                 out_encType,
+-                 out_encMethod,
+-                 out_pubKey);
+-  g_variant_unref (_ret);
+-_out:
+-  return _ret != NULL;
+-}
+-
+-/**
+- * org_deepin_dde_authenticate1_session_call_encrypt_key_sync:
+- * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+- * @arg_encryptType: Argument to pass with the method invocation.
+- * @arg_encryptMethod: Argument to pass with the method invocation.
+- * @out_encType: (out): Return location for return parameter or %NULL to ignore.
+- * @out_encMethod: (out): Return location for return parameter or %NULL to ignore.
+- * @out_pubKey: (out): Return location for return parameter or %NULL to ignore.
+- * @cancellable: (nullable): A #GCancellable or %NULL.
+- * @error: Return location for error or %NULL.
+- *
+- * Synchronously invokes the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.EncryptKey">EncryptKey()</link> D-Bus method on @proxy. The calling thread is blocked until a reply is received.
+- *
+- * See org_deepin_dde_authenticate1_session_call_encrypt_key() for the asynchronous version of this method.
+- *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
+- */
+-gboolean
+-org_deepin_dde_authenticate1_session_call_encrypt_key_sync (
+-    OrgDeepinDdeAuthenticate1Session *proxy,
+-    gint arg_encryptType,
+-    GVariant *arg_encryptMethod,
+-    gint *out_encType,
+-    GVariant **out_encMethod,
+-    gchar **out_pubKey,
+-    GCancellable *cancellable,
+-    GError **error)
+-{
+-  GVariant *_ret;
+-  _ret = g_dbus_proxy_call_sync (G_DBUS_PROXY (proxy),
+-    "EncryptKey",
+-    g_variant_new ("(i@ai)",
+-                   arg_encryptType,
+-                   arg_encryptMethod),
+-    G_DBUS_CALL_FLAGS_NONE,
+-    -1,
+-    cancellable,
+-    error);
+-  if (_ret == NULL)
+-    goto _out;
+-  g_variant_get (_ret,
+-                 "(i@ais)",
+-                 out_encType,
+-                 out_encMethod,
+-                 out_pubKey);
+-  g_variant_unref (_ret);
+-_out:
+-  return _ret != NULL;
++  g_signal_emit (object, ORG_DEEPIN_DDE__AUTHENTICATE1_SESSION_SIGNALS[ORG_DEEPIN_DDE__AUTHENTICATE1_SESSION_STATUS], 0, arg_flag, arg_status, arg_msg);
+ }
+ 
+ /**
+@@ -1533,7 +1710,7 @@ _out:
+  * @user_data: User data to pass to @callback.
+  *
+  * Asynchronously invokes the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.End">End()</link> D-Bus method on @proxy.
+- * When the operation is finished, @callback will be invoked in the <link linkend="g-main-context-push-thread-default">thread-default main loop</link> of the thread you are calling this method from.
++ * When the operation is finished, @callback will be invoked in the thread-default main loop of the thread you are calling this method from (see g_main_context_push_thread_default()).
+  * You can then call org_deepin_dde_authenticate1_session_call_end_finish() to get the result of the operation.
+  *
+  * See org_deepin_dde_authenticate1_session_call_end_sync() for the synchronous, blocking version of this method.
+@@ -1560,13 +1737,13 @@ org_deepin_dde_authenticate1_session_call_end (
+ /**
+  * org_deepin_dde_authenticate1_session_call_end_finish:
+  * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+- * @out_failNum: (out): Return location for return parameter or %NULL to ignore.
++ * @out_failNum: (out) (optional): Return location for return parameter or %NULL to ignore.
+  * @res: The #GAsyncResult obtained from the #GAsyncReadyCallback passed to org_deepin_dde_authenticate1_session_call_end().
+  * @error: Return location for error or %NULL.
+  *
+  * Finishes an operation started with org_deepin_dde_authenticate1_session_call_end().
+  *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
++ * Returns: (skip): %TRUE if the call succeeded, %FALSE if @error is set.
+  */
+ gboolean
+ org_deepin_dde_authenticate1_session_call_end_finish (
+@@ -1591,7 +1768,7 @@ _out:
+  * org_deepin_dde_authenticate1_session_call_end_sync:
+  * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+  * @arg_flag: Argument to pass with the method invocation.
+- * @out_failNum: (out): Return location for return parameter or %NULL to ignore.
++ * @out_failNum: (out) (optional): Return location for return parameter or %NULL to ignore.
+  * @cancellable: (nullable): A #GCancellable or %NULL.
+  * @error: Return location for error or %NULL.
+  *
+@@ -1599,7 +1776,7 @@ _out:
+  *
+  * See org_deepin_dde_authenticate1_session_call_end() for the asynchronous version of this method.
+  *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
++ * Returns: (skip): %TRUE if the call succeeded, %FALSE if @error is set.
+  */
+ gboolean
+ org_deepin_dde_authenticate1_session_call_end_sync (
+@@ -1636,7 +1813,7 @@ _out:
+  * @user_data: User data to pass to @callback.
+  *
+  * Asynchronously invokes the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.GetResult">GetResult()</link> D-Bus method on @proxy.
+- * When the operation is finished, @callback will be invoked in the <link linkend="g-main-context-push-thread-default">thread-default main loop</link> of the thread you are calling this method from.
++ * When the operation is finished, @callback will be invoked in the thread-default main loop of the thread you are calling this method from (see g_main_context_push_thread_default()).
+  * You can then call org_deepin_dde_authenticate1_session_call_get_result_finish() to get the result of the operation.
+  *
+  * See org_deepin_dde_authenticate1_session_call_get_result_sync() for the synchronous, blocking version of this method.
+@@ -1661,13 +1838,13 @@ org_deepin_dde_authenticate1_session_call_get_result (
+ /**
+  * org_deepin_dde_authenticate1_session_call_get_result_finish:
+  * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+- * @out_result: (out): Return location for return parameter or %NULL to ignore.
++ * @out_result: (out) (optional): Return location for return parameter or %NULL to ignore.
+  * @res: The #GAsyncResult obtained from the #GAsyncReadyCallback passed to org_deepin_dde_authenticate1_session_call_get_result().
+  * @error: Return location for error or %NULL.
+  *
+  * Finishes an operation started with org_deepin_dde_authenticate1_session_call_get_result().
+  *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
++ * Returns: (skip): %TRUE if the call succeeded, %FALSE if @error is set.
+  */
+ gboolean
+ org_deepin_dde_authenticate1_session_call_get_result_finish (
+@@ -1691,7 +1868,7 @@ _out:
+ /**
+  * org_deepin_dde_authenticate1_session_call_get_result_sync:
+  * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+- * @out_result: (out): Return location for return parameter or %NULL to ignore.
++ * @out_result: (out) (optional): Return location for return parameter or %NULL to ignore.
+  * @cancellable: (nullable): A #GCancellable or %NULL.
+  * @error: Return location for error or %NULL.
+  *
+@@ -1699,7 +1876,7 @@ _out:
+  *
+  * See org_deepin_dde_authenticate1_session_call_get_result() for the asynchronous version of this method.
+  *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
++ * Returns: (skip): %TRUE if the call succeeded, %FALSE if @error is set.
+  */
+ gboolean
+ org_deepin_dde_authenticate1_session_call_get_result_sync (
+@@ -1734,7 +1911,7 @@ _out:
+  * @user_data: User data to pass to @callback.
+  *
+  * Asynchronously invokes the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.PrivilegesDisable">PrivilegesDisable()</link> D-Bus method on @proxy.
+- * When the operation is finished, @callback will be invoked in the <link linkend="g-main-context-push-thread-default">thread-default main loop</link> of the thread you are calling this method from.
++ * When the operation is finished, @callback will be invoked in the thread-default main loop of the thread you are calling this method from (see g_main_context_push_thread_default()).
+  * You can then call org_deepin_dde_authenticate1_session_call_privileges_disable_finish() to get the result of the operation.
+  *
+  * See org_deepin_dde_authenticate1_session_call_privileges_disable_sync() for the synchronous, blocking version of this method.
+@@ -1764,7 +1941,7 @@ org_deepin_dde_authenticate1_session_call_privileges_disable (
+  *
+  * Finishes an operation started with org_deepin_dde_authenticate1_session_call_privileges_disable().
+  *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
++ * Returns: (skip): %TRUE if the call succeeded, %FALSE if @error is set.
+  */
+ gboolean
+ org_deepin_dde_authenticate1_session_call_privileges_disable_finish (
+@@ -1793,7 +1970,7 @@ _out:
+  *
+  * See org_deepin_dde_authenticate1_session_call_privileges_disable() for the asynchronous version of this method.
+  *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
++ * Returns: (skip): %TRUE if the call succeeded, %FALSE if @error is set.
+  */
+ gboolean
+ org_deepin_dde_authenticate1_session_call_privileges_disable_sync (
+@@ -1827,7 +2004,7 @@ _out:
+  * @user_data: User data to pass to @callback.
+  *
+  * Asynchronously invokes the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.PrivilegesEnable">PrivilegesEnable()</link> D-Bus method on @proxy.
+- * When the operation is finished, @callback will be invoked in the <link linkend="g-main-context-push-thread-default">thread-default main loop</link> of the thread you are calling this method from.
++ * When the operation is finished, @callback will be invoked in the thread-default main loop of the thread you are calling this method from (see g_main_context_push_thread_default()).
+  * You can then call org_deepin_dde_authenticate1_session_call_privileges_enable_finish() to get the result of the operation.
+  *
+  * See org_deepin_dde_authenticate1_session_call_privileges_enable_sync() for the synchronous, blocking version of this method.
+@@ -1854,13 +2031,13 @@ org_deepin_dde_authenticate1_session_call_privileges_enable (
+ /**
+  * org_deepin_dde_authenticate1_session_call_privileges_enable_finish:
+  * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+- * @out_enabled: (out): Return location for return parameter or %NULL to ignore.
++ * @out_enabled: (out) (optional): Return location for return parameter or %NULL to ignore.
+  * @res: The #GAsyncResult obtained from the #GAsyncReadyCallback passed to org_deepin_dde_authenticate1_session_call_privileges_enable().
+  * @error: Return location for error or %NULL.
+  *
+  * Finishes an operation started with org_deepin_dde_authenticate1_session_call_privileges_enable().
+  *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
++ * Returns: (skip): %TRUE if the call succeeded, %FALSE if @error is set.
+  */
+ gboolean
+ org_deepin_dde_authenticate1_session_call_privileges_enable_finish (
+@@ -1885,7 +2062,7 @@ _out:
+  * org_deepin_dde_authenticate1_session_call_privileges_enable_sync:
+  * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+  * @arg_masterPath: Argument to pass with the method invocation.
+- * @out_enabled: (out): Return location for return parameter or %NULL to ignore.
++ * @out_enabled: (out) (optional): Return location for return parameter or %NULL to ignore.
+  * @cancellable: (nullable): A #GCancellable or %NULL.
+  * @error: Return location for error or %NULL.
+  *
+@@ -1893,7 +2070,7 @@ _out:
+  *
+  * See org_deepin_dde_authenticate1_session_call_privileges_enable() for the asynchronous version of this method.
+  *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
++ * Returns: (skip): %TRUE if the call succeeded, %FALSE if @error is set.
+  */
+ gboolean
+ org_deepin_dde_authenticate1_session_call_privileges_enable_sync (
+@@ -1930,7 +2107,7 @@ _out:
+  * @user_data: User data to pass to @callback.
+  *
+  * Asynchronously invokes the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.Quit">Quit()</link> D-Bus method on @proxy.
+- * When the operation is finished, @callback will be invoked in the <link linkend="g-main-context-push-thread-default">thread-default main loop</link> of the thread you are calling this method from.
++ * When the operation is finished, @callback will be invoked in the thread-default main loop of the thread you are calling this method from (see g_main_context_push_thread_default()).
+  * You can then call org_deepin_dde_authenticate1_session_call_quit_finish() to get the result of the operation.
+  *
+  * See org_deepin_dde_authenticate1_session_call_quit_sync() for the synchronous, blocking version of this method.
+@@ -1960,7 +2137,7 @@ org_deepin_dde_authenticate1_session_call_quit (
+  *
+  * Finishes an operation started with org_deepin_dde_authenticate1_session_call_quit().
+  *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
++ * Returns: (skip): %TRUE if the call succeeded, %FALSE if @error is set.
+  */
+ gboolean
+ org_deepin_dde_authenticate1_session_call_quit_finish (
+@@ -1989,7 +2166,7 @@ _out:
+  *
+  * See org_deepin_dde_authenticate1_session_call_quit() for the asynchronous version of this method.
+  *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
++ * Returns: (skip): %TRUE if the call succeeded, %FALSE if @error is set.
+  */
+ gboolean
+ org_deepin_dde_authenticate1_session_call_quit_sync (
+@@ -2023,7 +2200,7 @@ _out:
+  * @user_data: User data to pass to @callback.
+  *
+  * Asynchronously invokes the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.SetQuitFlag">SetQuitFlag()</link> D-Bus method on @proxy.
+- * When the operation is finished, @callback will be invoked in the <link linkend="g-main-context-push-thread-default">thread-default main loop</link> of the thread you are calling this method from.
++ * When the operation is finished, @callback will be invoked in the thread-default main loop of the thread you are calling this method from (see g_main_context_push_thread_default()).
+  * You can then call org_deepin_dde_authenticate1_session_call_set_quit_flag_finish() to get the result of the operation.
+  *
+  * See org_deepin_dde_authenticate1_session_call_set_quit_flag_sync() for the synchronous, blocking version of this method.
+@@ -2055,7 +2232,7 @@ org_deepin_dde_authenticate1_session_call_set_quit_flag (
+  *
+  * Finishes an operation started with org_deepin_dde_authenticate1_session_call_set_quit_flag().
+  *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
++ * Returns: (skip): %TRUE if the call succeeded, %FALSE if @error is set.
+  */
+ gboolean
+ org_deepin_dde_authenticate1_session_call_set_quit_flag_finish (
+@@ -2085,7 +2262,7 @@ _out:
+  *
+  * See org_deepin_dde_authenticate1_session_call_set_quit_flag() for the asynchronous version of this method.
+  *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
++ * Returns: (skip): %TRUE if the call succeeded, %FALSE if @error is set.
+  */
+ gboolean
+ org_deepin_dde_authenticate1_session_call_set_quit_flag_sync (
+@@ -2113,59 +2290,64 @@ _out:
+ }
+ 
+ /**
+- * org_deepin_dde_authenticate1_session_call_set_token:
++ * org_deepin_dde_authenticate1_session_call_set_token_by_fd:
+  * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+  * @arg_flag: Argument to pass with the method invocation.
+  * @arg_token: Argument to pass with the method invocation.
++ * @fd_list: (nullable): A #GUnixFDList or %NULL.
+  * @cancellable: (nullable): A #GCancellable or %NULL.
+  * @callback: A #GAsyncReadyCallback to call when the request is satisfied or %NULL.
+  * @user_data: User data to pass to @callback.
+  *
+- * Asynchronously invokes the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.SetToken">SetToken()</link> D-Bus method on @proxy.
+- * When the operation is finished, @callback will be invoked in the <link linkend="g-main-context-push-thread-default">thread-default main loop</link> of the thread you are calling this method from.
+- * You can then call org_deepin_dde_authenticate1_session_call_set_token_finish() to get the result of the operation.
++ * Asynchronously invokes the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.SetTokenByFD">SetTokenByFD()</link> D-Bus method on @proxy.
++ * When the operation is finished, @callback will be invoked in the thread-default main loop of the thread you are calling this method from (see g_main_context_push_thread_default()).
++ * You can then call org_deepin_dde_authenticate1_session_call_set_token_by_fd_finish() to get the result of the operation.
+  *
+- * See org_deepin_dde_authenticate1_session_call_set_token_sync() for the synchronous, blocking version of this method.
++ * See org_deepin_dde_authenticate1_session_call_set_token_by_fd_sync() for the synchronous, blocking version of this method.
+  */
+ void
+-org_deepin_dde_authenticate1_session_call_set_token (
++org_deepin_dde_authenticate1_session_call_set_token_by_fd (
+     OrgDeepinDdeAuthenticate1Session *proxy,
+     gint arg_flag,
+     GVariant *arg_token,
++    GUnixFDList *fd_list,
+     GCancellable *cancellable,
+     GAsyncReadyCallback callback,
+     gpointer user_data)
+ {
+-  g_dbus_proxy_call (G_DBUS_PROXY (proxy),
+-    "SetToken",
+-    g_variant_new ("(i@ay)",
++  g_dbus_proxy_call_with_unix_fd_list (G_DBUS_PROXY (proxy),
++    "SetTokenByFD",
++    g_variant_new ("(i@h)",
+                    arg_flag,
+                    arg_token),
+     G_DBUS_CALL_FLAGS_NONE,
+     -1,
++    fd_list,
+     cancellable,
+     callback,
+     user_data);
+ }
+ 
+ /**
+- * org_deepin_dde_authenticate1_session_call_set_token_finish:
++ * org_deepin_dde_authenticate1_session_call_set_token_by_fd_finish:
+  * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+- * @res: The #GAsyncResult obtained from the #GAsyncReadyCallback passed to org_deepin_dde_authenticate1_session_call_set_token().
++ * @out_fd_list: (out) (optional) (nullable): Return location for a #GUnixFDList or %NULL to ignore.
++ * @res: The #GAsyncResult obtained from the #GAsyncReadyCallback passed to org_deepin_dde_authenticate1_session_call_set_token_by_fd().
+  * @error: Return location for error or %NULL.
+  *
+- * Finishes an operation started with org_deepin_dde_authenticate1_session_call_set_token().
++ * Finishes an operation started with org_deepin_dde_authenticate1_session_call_set_token_by_fd().
+  *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
++ * Returns: (skip): %TRUE if the call succeeded, %FALSE if @error is set.
+  */
+ gboolean
+-org_deepin_dde_authenticate1_session_call_set_token_finish (
++org_deepin_dde_authenticate1_session_call_set_token_by_fd_finish (
+     OrgDeepinDdeAuthenticate1Session *proxy,
++    GUnixFDList **out_fd_list,
+     GAsyncResult *res,
+     GError **error)
+ {
+   GVariant *_ret;
+-  _ret = g_dbus_proxy_call_finish (G_DBUS_PROXY (proxy), res, error);
++  _ret = g_dbus_proxy_call_with_unix_fd_list_finish (G_DBUS_PROXY (proxy), out_fd_list, res, error);
+   if (_ret == NULL)
+     goto _out;
+   g_variant_get (_ret,
+@@ -2176,35 +2358,41 @@ _out:
+ }
+ 
+ /**
+- * org_deepin_dde_authenticate1_session_call_set_token_sync:
++ * org_deepin_dde_authenticate1_session_call_set_token_by_fd_sync:
+  * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+  * @arg_flag: Argument to pass with the method invocation.
+  * @arg_token: Argument to pass with the method invocation.
++ * @fd_list: (nullable): A #GUnixFDList or %NULL.
++ * @out_fd_list: (out) (optional) (nullable): Return location for a #GUnixFDList or %NULL.
+  * @cancellable: (nullable): A #GCancellable or %NULL.
+  * @error: Return location for error or %NULL.
+  *
+- * Synchronously invokes the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.SetToken">SetToken()</link> D-Bus method on @proxy. The calling thread is blocked until a reply is received.
++ * Synchronously invokes the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.SetTokenByFD">SetTokenByFD()</link> D-Bus method on @proxy. The calling thread is blocked until a reply is received.
+  *
+- * See org_deepin_dde_authenticate1_session_call_set_token() for the asynchronous version of this method.
++ * See org_deepin_dde_authenticate1_session_call_set_token_by_fd() for the asynchronous version of this method.
+  *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
++ * Returns: (skip): %TRUE if the call succeeded, %FALSE if @error is set.
+  */
+ gboolean
+-org_deepin_dde_authenticate1_session_call_set_token_sync (
++org_deepin_dde_authenticate1_session_call_set_token_by_fd_sync (
+     OrgDeepinDdeAuthenticate1Session *proxy,
+     gint arg_flag,
+     GVariant *arg_token,
++    GUnixFDList  *fd_list,
++    GUnixFDList **out_fd_list,
+     GCancellable *cancellable,
+     GError **error)
+ {
+   GVariant *_ret;
+-  _ret = g_dbus_proxy_call_sync (G_DBUS_PROXY (proxy),
+-    "SetToken",
+-    g_variant_new ("(i@ay)",
++  _ret = g_dbus_proxy_call_with_unix_fd_list_sync (G_DBUS_PROXY (proxy),
++    "SetTokenByFD",
++    g_variant_new ("(i@h)",
+                    arg_flag,
+                    arg_token),
+     G_DBUS_CALL_FLAGS_NONE,
+     -1,
++    fd_list,
++    out_fd_list,
+     cancellable,
+     error);
+   if (_ret == NULL)
+@@ -2226,7 +2414,7 @@ _out:
+  * @user_data: User data to pass to @callback.
+  *
+  * Asynchronously invokes the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.Start">Start()</link> D-Bus method on @proxy.
+- * When the operation is finished, @callback will be invoked in the <link linkend="g-main-context-push-thread-default">thread-default main loop</link> of the thread you are calling this method from.
++ * When the operation is finished, @callback will be invoked in the thread-default main loop of the thread you are calling this method from (see g_main_context_push_thread_default()).
+  * You can then call org_deepin_dde_authenticate1_session_call_start_finish() to get the result of the operation.
+  *
+  * See org_deepin_dde_authenticate1_session_call_start_sync() for the synchronous, blocking version of this method.
+@@ -2255,13 +2443,13 @@ org_deepin_dde_authenticate1_session_call_start (
+ /**
+  * org_deepin_dde_authenticate1_session_call_start_finish:
+  * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+- * @out_failNum: (out): Return location for return parameter or %NULL to ignore.
++ * @out_failNum: (out) (optional): Return location for return parameter or %NULL to ignore.
+  * @res: The #GAsyncResult obtained from the #GAsyncReadyCallback passed to org_deepin_dde_authenticate1_session_call_start().
+  * @error: Return location for error or %NULL.
+  *
+  * Finishes an operation started with org_deepin_dde_authenticate1_session_call_start().
+  *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
++ * Returns: (skip): %TRUE if the call succeeded, %FALSE if @error is set.
+  */
+ gboolean
+ org_deepin_dde_authenticate1_session_call_start_finish (
+@@ -2287,7 +2475,7 @@ _out:
+  * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+  * @arg_flag: Argument to pass with the method invocation.
+  * @arg_timeout: Argument to pass with the method invocation.
+- * @out_failNum: (out): Return location for return parameter or %NULL to ignore.
++ * @out_failNum: (out) (optional): Return location for return parameter or %NULL to ignore.
+  * @cancellable: (nullable): A #GCancellable or %NULL.
+  * @error: Return location for error or %NULL.
+  *
+@@ -2295,7 +2483,7 @@ _out:
+  *
+  * See org_deepin_dde_authenticate1_session_call_start() for the asynchronous version of this method.
+  *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
++ * Returns: (skip): %TRUE if the call succeeded, %FALSE if @error is set.
+  */
+ gboolean
+ org_deepin_dde_authenticate1_session_call_start_sync (
+@@ -2326,131 +2514,6 @@ _out:
+   return _ret != NULL;
+ }
+ 
+-/**
+- * org_deepin_dde_authenticate1_session_call_set_symmetric_key:
+- * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+- * @arg_key: Argument to pass with the method invocation.
+- * @cancellable: (nullable): A #GCancellable or %NULL.
+- * @callback: A #GAsyncReadyCallback to call when the request is satisfied or %NULL.
+- * @user_data: User data to pass to @callback.
+- *
+- * Asynchronously invokes the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.SetSymmetricKey">SetSymmetricKey()</link> D-Bus method on @proxy.
+- * When the operation is finished, @callback will be invoked in the <link linkend="g-main-context-push-thread-default">thread-default main loop</link> of the thread you are calling this method from.
+- * You can then call org_deepin_dde_authenticate1_session_call_set_symmetric_key_finish() to get the result of the operation.
+- *
+- * See org_deepin_dde_authenticate1_session_call_set_symmetric_key_sync() for the synchronous, blocking version of this method.
+- */
+-void
+-org_deepin_dde_authenticate1_session_call_set_symmetric_key (
+-    OrgDeepinDdeAuthenticate1Session *proxy,
+-    GVariant *arg_key,
+-    GCancellable *cancellable,
+-    GAsyncReadyCallback callback,
+-    gpointer user_data)
+-{
+-  g_dbus_proxy_call (G_DBUS_PROXY (proxy),
+-    "SetSymmetricKey",
+-    g_variant_new ("(@ay)",
+-                   arg_key),
+-    G_DBUS_CALL_FLAGS_NONE,
+-    -1,
+-    cancellable,
+-    callback,
+-    user_data);
+-}
+-
+-/**
+- * org_deepin_dde_authenticate1_session_call_set_symmetric_key_finish:
+- * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+- * @res: The #GAsyncResult obtained from the #GAsyncReadyCallback passed to org_deepin_dde_authenticate1_session_call_set_symmetric_key().
+- * @error: Return location for error or %NULL.
+- *
+- * Finishes an operation started with org_deepin_dde_authenticate1_session_call_set_symmetric_key().
+- *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
+- */
+-gboolean
+-org_deepin_dde_authenticate1_session_call_set_symmetric_key_finish (
+-    OrgDeepinDdeAuthenticate1Session *proxy,
+-    GAsyncResult *res,
+-    GError **error)
+-{
+-  GVariant *_ret;
+-  _ret = g_dbus_proxy_call_finish (G_DBUS_PROXY (proxy), res, error);
+-  if (_ret == NULL)
+-    goto _out;
+-  g_variant_get (_ret,
+-                 "()");
+-  g_variant_unref (_ret);
+-_out:
+-  return _ret != NULL;
+-}
+-
+-/**
+- * org_deepin_dde_authenticate1_session_call_set_symmetric_key_sync:
+- * @proxy: A #OrgDeepinDdeAuthenticate1SessionProxy.
+- * @arg_key: Argument to pass with the method invocation.
+- * @cancellable: (nullable): A #GCancellable or %NULL.
+- * @error: Return location for error or %NULL.
+- *
+- * Synchronously invokes the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.SetSymmetricKey">SetSymmetricKey()</link> D-Bus method on @proxy. The calling thread is blocked until a reply is received.
+- *
+- * See org_deepin_dde_authenticate1_session_call_set_symmetric_key() for the asynchronous version of this method.
+- *
+- * Returns: (skip): %TRUE if the call succeded, %FALSE if @error is set.
+- */
+-gboolean
+-org_deepin_dde_authenticate1_session_call_set_symmetric_key_sync (
+-    OrgDeepinDdeAuthenticate1Session *proxy,
+-    GVariant *arg_key,
+-    GCancellable *cancellable,
+-    GError **error)
+-{
+-  GVariant *_ret;
+-  _ret = g_dbus_proxy_call_sync (G_DBUS_PROXY (proxy),
+-    "SetSymmetricKey",
+-    g_variant_new ("(@ay)",
+-                   arg_key),
+-    G_DBUS_CALL_FLAGS_NONE,
+-    -1,
+-    cancellable,
+-    error);
+-  if (_ret == NULL)
+-    goto _out;
+-  g_variant_get (_ret,
+-                 "()");
+-  g_variant_unref (_ret);
+-_out:
+-  return _ret != NULL;
+-}
+-
+-/**
+- * org_deepin_dde_authenticate1_session_complete_encrypt_key:
+- * @object: A #OrgDeepinDdeAuthenticate1Session.
+- * @invocation: (transfer full): A #GDBusMethodInvocation.
+- * @encType: Parameter to return.
+- * @encMethod: Parameter to return.
+- * @pubKey: Parameter to return.
+- *
+- * Helper function used in service implementations to finish handling invocations of the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.EncryptKey">EncryptKey()</link> D-Bus method. If you instead want to finish handling an invocation by returning an error, use g_dbus_method_invocation_return_error() or similar.
+- *
+- * This method will free @invocation, you cannot use it afterwards.
+- */
+-void
+-org_deepin_dde_authenticate1_session_complete_encrypt_key (
+-    OrgDeepinDdeAuthenticate1Session *object,
+-    GDBusMethodInvocation *invocation,
+-    gint encType,
+-    GVariant *encMethod,
+-    const gchar *pubKey)
+-{
+-  g_dbus_method_invocation_return_value (invocation,
+-    g_variant_new ("(i@ais)",
+-                   encType,
+-                   encMethod,
+-                   pubKey));
+-}
+-
+ /**
+  * org_deepin_dde_authenticate1_session_complete_end:
+  * @object: A #OrgDeepinDdeAuthenticate1Session.
+@@ -2463,7 +2526,7 @@ org_deepin_dde_authenticate1_session_complete_encrypt_key (
+  */
+ void
+ org_deepin_dde_authenticate1_session_complete_end (
+-    OrgDeepinDdeAuthenticate1Session *object,
++    OrgDeepinDdeAuthenticate1Session *object G_GNUC_UNUSED,
+     GDBusMethodInvocation *invocation,
+     gint failNum)
+ {
+@@ -2484,7 +2547,7 @@ org_deepin_dde_authenticate1_session_complete_end (
+  */
+ void
+ org_deepin_dde_authenticate1_session_complete_get_result (
+-    OrgDeepinDdeAuthenticate1Session *object,
++    OrgDeepinDdeAuthenticate1Session *object G_GNUC_UNUSED,
+     GDBusMethodInvocation *invocation,
+     gint result)
+ {
+@@ -2504,7 +2567,7 @@ org_deepin_dde_authenticate1_session_complete_get_result (
+  */
+ void
+ org_deepin_dde_authenticate1_session_complete_privileges_disable (
+-    OrgDeepinDdeAuthenticate1Session *object,
++    OrgDeepinDdeAuthenticate1Session *object G_GNUC_UNUSED,
+     GDBusMethodInvocation *invocation)
+ {
+   g_dbus_method_invocation_return_value (invocation,
+@@ -2523,7 +2586,7 @@ org_deepin_dde_authenticate1_session_complete_privileges_disable (
+  */
+ void
+ org_deepin_dde_authenticate1_session_complete_privileges_enable (
+-    OrgDeepinDdeAuthenticate1Session *object,
++    OrgDeepinDdeAuthenticate1Session *object G_GNUC_UNUSED,
+     GDBusMethodInvocation *invocation,
+     gboolean enabled)
+ {
+@@ -2543,7 +2606,7 @@ org_deepin_dde_authenticate1_session_complete_privileges_enable (
+  */
+ void
+ org_deepin_dde_authenticate1_session_complete_quit (
+-    OrgDeepinDdeAuthenticate1Session *object,
++    OrgDeepinDdeAuthenticate1Session *object G_GNUC_UNUSED,
+     GDBusMethodInvocation *invocation)
+ {
+   g_dbus_method_invocation_return_value (invocation,
+@@ -2561,7 +2624,7 @@ org_deepin_dde_authenticate1_session_complete_quit (
+  */
+ void
+ org_deepin_dde_authenticate1_session_complete_set_quit_flag (
+-    OrgDeepinDdeAuthenticate1Session *object,
++    OrgDeepinDdeAuthenticate1Session *object G_GNUC_UNUSED,
+     GDBusMethodInvocation *invocation)
+ {
+   g_dbus_method_invocation_return_value (invocation,
+@@ -2569,21 +2632,24 @@ org_deepin_dde_authenticate1_session_complete_set_quit_flag (
+ }
+ 
+ /**
+- * org_deepin_dde_authenticate1_session_complete_set_token:
++ * org_deepin_dde_authenticate1_session_complete_set_token_by_fd:
+  * @object: A #OrgDeepinDdeAuthenticate1Session.
+  * @invocation: (transfer full): A #GDBusMethodInvocation.
++ * @fd_list: (nullable): A #GUnixFDList or %NULL.
+  *
+- * Helper function used in service implementations to finish handling invocations of the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.SetToken">SetToken()</link> D-Bus method. If you instead want to finish handling an invocation by returning an error, use g_dbus_method_invocation_return_error() or similar.
++ * Helper function used in service implementations to finish handling invocations of the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.SetTokenByFD">SetTokenByFD()</link> D-Bus method. If you instead want to finish handling an invocation by returning an error, use g_dbus_method_invocation_return_error() or similar.
+  *
+  * This method will free @invocation, you cannot use it afterwards.
+  */
+ void
+-org_deepin_dde_authenticate1_session_complete_set_token (
+-    OrgDeepinDdeAuthenticate1Session *object,
+-    GDBusMethodInvocation *invocation)
++org_deepin_dde_authenticate1_session_complete_set_token_by_fd (
++    OrgDeepinDdeAuthenticate1Session *object G_GNUC_UNUSED,
++    GDBusMethodInvocation *invocation,
++    GUnixFDList *fd_list)
+ {
+-  g_dbus_method_invocation_return_value (invocation,
+-    g_variant_new ("()"));
++  g_dbus_method_invocation_return_value_with_unix_fd_list (invocation,
++    g_variant_new ("()"),
++    fd_list);
+ }
+ 
+ /**
+@@ -2598,7 +2664,7 @@ org_deepin_dde_authenticate1_session_complete_set_token (
+  */
+ void
+ org_deepin_dde_authenticate1_session_complete_start (
+-    OrgDeepinDdeAuthenticate1Session *object,
++    OrgDeepinDdeAuthenticate1Session *object G_GNUC_UNUSED,
+     GDBusMethodInvocation *invocation,
+     gint failNum)
+ {
+@@ -2607,24 +2673,6 @@ org_deepin_dde_authenticate1_session_complete_start (
+                    failNum));
+ }
+ 
+-/**
+- * org_deepin_dde_authenticate1_session_complete_set_symmetric_key:
+- * @object: A #OrgDeepinDdeAuthenticate1Session.
+- * @invocation: (transfer full): A #GDBusMethodInvocation.
+- *
+- * Helper function used in service implementations to finish handling invocations of the <link linkend="gdbus-method-org-deepin-dde-Authenticate1-Session.SetSymmetricKey">SetSymmetricKey()</link> D-Bus method. If you instead want to finish handling an invocation by returning an error, use g_dbus_method_invocation_return_error() or similar.
+- *
+- * This method will free @invocation, you cannot use it afterwards.
+- */
+-void
+-org_deepin_dde_authenticate1_session_complete_set_symmetric_key (
+-    OrgDeepinDdeAuthenticate1Session *object,
+-    GDBusMethodInvocation *invocation)
+-{
+-  g_dbus_method_invocation_return_value (invocation,
+-    g_variant_new ("()"));
+-}
+-
+ /* ------------------------------------------------------------------------ */
+ 
+ /**
+@@ -2650,11 +2698,11 @@ static void org_deepin_dde_authenticate1_session_proxy_iface_init (OrgDeepinDdeA
+ #if GLIB_VERSION_MAX_ALLOWED >= GLIB_VERSION_2_38
+ G_DEFINE_TYPE_WITH_CODE (OrgDeepinDdeAuthenticate1SessionProxy, org_deepin_dde_authenticate1_session_proxy, G_TYPE_DBUS_PROXY,
+                          G_ADD_PRIVATE (OrgDeepinDdeAuthenticate1SessionProxy)
+-                         G_IMPLEMENT_INTERFACE (TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION, org_deepin_dde_authenticate1_session_proxy_iface_init))
++                         G_IMPLEMENT_INTERFACE (ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION, org_deepin_dde_authenticate1_session_proxy_iface_init))
+ 
+ #else
+ G_DEFINE_TYPE_WITH_CODE (OrgDeepinDdeAuthenticate1SessionProxy, org_deepin_dde_authenticate1_session_proxy, G_TYPE_DBUS_PROXY,
+-                         G_IMPLEMENT_INTERFACE (TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION, org_deepin_dde_authenticate1_session_proxy_iface_init))
++                         G_IMPLEMENT_INTERFACE (ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION, org_deepin_dde_authenticate1_session_proxy_iface_init))
+ 
+ #endif
+ static void
+@@ -2750,7 +2798,7 @@ org_deepin_dde_authenticate1_session_proxy_g_signal (GDBusProxy *proxy,
+     return;
+   num_params = g_variant_n_children (parameters);
+   paramv = g_new0 (GValue, num_params + 1);
+-  g_value_init (&paramv[0], TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION);
++  g_value_init (&paramv[0], ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION);
+   g_value_set_object (&paramv[0], proxy);
+   g_variant_iter_init (&iter, parameters);
+   n = 1;
+@@ -2767,7 +2815,7 @@ org_deepin_dde_authenticate1_session_proxy_g_signal (GDBusProxy *proxy,
+         g_dbus_gvariant_to_gvalue (child, &paramv[n++]);
+       g_variant_unref (child);
+     }
+-  signal_id = g_signal_lookup (info->signal_name, TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION);
++  signal_id = g_signal_lookup (info->signal_name, ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION);
+   g_signal_emitv (paramv, signal_id, 0, NULL);
+   for (n = 0; n < num_params + 1; n++)
+     g_value_unset (&paramv[n]);
+@@ -2807,7 +2855,7 @@ org_deepin_dde_authenticate1_session_proxy_get_is_mfa (OrgDeepinDdeAuthenticate1
+ {
+   OrgDeepinDdeAuthenticate1SessionProxy *proxy = ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY (object);
+   GVariant *variant;
+-  gboolean value = 0;
++  gboolean value = FALSE;
+   variant = g_dbus_proxy_get_cached_property (G_DBUS_PROXY (proxy), "IsMFA");
+   if (variant != NULL)
+     {
+@@ -2896,7 +2944,7 @@ org_deepin_dde_authenticate1_session_proxy_init (OrgDeepinDdeAuthenticate1Sessio
+ #if GLIB_VERSION_MAX_ALLOWED >= GLIB_VERSION_2_38
+   proxy->priv = org_deepin_dde_authenticate1_session_proxy_get_instance_private (proxy);
+ #else
+-  proxy->priv = G_TYPE_INSTANCE_GET_PRIVATE (proxy, TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY, OrgDeepinDdeAuthenticate1SessionProxyPrivate);
++  proxy->priv = G_TYPE_INSTANCE_GET_PRIVATE (proxy, ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_PROXY, OrgDeepinDdeAuthenticate1SessionProxyPrivate);
+ #endif
+ 
+   g_dbus_proxy_set_interface_info (G_DBUS_PROXY (proxy), org_deepin_dde_authenticate1_session_interface_info ());
+@@ -2947,7 +2995,7 @@ org_deepin_dde_authenticate1_session_proxy_iface_init (OrgDeepinDdeAuthenticate1
+  *
+  * Asynchronously creates a proxy for the D-Bus interface <link linkend="gdbus-interface-org-deepin-dde-Authenticate1-Session.top_of_page">org.deepin.dde.Authenticate1.Session</link>. See g_dbus_proxy_new() for more details.
+  *
+- * When the operation is finished, @callback will be invoked in the <link linkend="g-main-context-push-thread-default">thread-default main loop</link> of the thread you are calling this method from.
++ * When the operation is finished, @callback will be invoked in the thread-default main loop of the thread you are calling this method from (see g_main_context_push_thread_default()).
+  * You can then call org_deepin_dde_authenticate1_session_proxy_new_finish() to get the result of the operation.
+  *
+  * See org_deepin_dde_authenticate1_session_proxy_new_sync() for the synchronous, blocking version of this constructor.
+@@ -2962,7 +3010,7 @@ org_deepin_dde_authenticate1_session_proxy_new (
+     GAsyncReadyCallback  callback,
+     gpointer             user_data)
+ {
+-  g_async_initable_new_async (TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY, G_PRIORITY_DEFAULT, cancellable, callback, user_data, "g-flags", flags, "g-name", name, "g-connection", connection, "g-object-path", object_path, "g-interface-name", "org.deepin.dde.Authenticate1.Session", NULL);
++  g_async_initable_new_async (ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_PROXY, G_PRIORITY_DEFAULT, cancellable, callback, user_data, "g-flags", flags, "g-name", name, "g-connection", connection, "g-object-path", object_path, "g-interface-name", "org.deepin.dde.Authenticate1.Session", NULL);
+ }
+ 
+ /**
+@@ -3017,7 +3065,7 @@ org_deepin_dde_authenticate1_session_proxy_new_sync (
+     GError             **error)
+ {
+   GInitable *ret;
+-  ret = g_initable_new (TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY, cancellable, error, "g-flags", flags, "g-name", name, "g-connection", connection, "g-object-path", object_path, "g-interface-name", "org.deepin.dde.Authenticate1.Session", NULL);
++  ret = g_initable_new (ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_PROXY, cancellable, error, "g-flags", flags, "g-name", name, "g-connection", connection, "g-object-path", object_path, "g-interface-name", "org.deepin.dde.Authenticate1.Session", NULL);
+   if (ret != NULL)
+     return ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION (ret);
+   else
+@@ -3037,7 +3085,7 @@ org_deepin_dde_authenticate1_session_proxy_new_sync (
+  *
+  * Like org_deepin_dde_authenticate1_session_proxy_new() but takes a #GBusType instead of a #GDBusConnection.
+  *
+- * When the operation is finished, @callback will be invoked in the <link linkend="g-main-context-push-thread-default">thread-default main loop</link> of the thread you are calling this method from.
++ * When the operation is finished, @callback will be invoked in the thread-default main loop of the thread you are calling this method from (see g_main_context_push_thread_default()).
+  * You can then call org_deepin_dde_authenticate1_session_proxy_new_for_bus_finish() to get the result of the operation.
+  *
+  * See org_deepin_dde_authenticate1_session_proxy_new_for_bus_sync() for the synchronous, blocking version of this constructor.
+@@ -3052,7 +3100,7 @@ org_deepin_dde_authenticate1_session_proxy_new_for_bus (
+     GAsyncReadyCallback  callback,
+     gpointer             user_data)
+ {
+-  g_async_initable_new_async (TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY, G_PRIORITY_DEFAULT, cancellable, callback, user_data, "g-flags", flags, "g-name", name, "g-bus-type", bus_type, "g-object-path", object_path, "g-interface-name", "org.deepin.dde.Authenticate1.Session", NULL);
++  g_async_initable_new_async (ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_PROXY, G_PRIORITY_DEFAULT, cancellable, callback, user_data, "g-flags", flags, "g-name", name, "g-bus-type", bus_type, "g-object-path", object_path, "g-interface-name", "org.deepin.dde.Authenticate1.Session", NULL);
+ }
+ 
+ /**
+@@ -3107,7 +3155,7 @@ org_deepin_dde_authenticate1_session_proxy_new_for_bus_sync (
+     GError             **error)
+ {
+   GInitable *ret;
+-  ret = g_initable_new (TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY, cancellable, error, "g-flags", flags, "g-name", name, "g-bus-type", bus_type, "g-object-path", object_path, "g-interface-name", "org.deepin.dde.Authenticate1.Session", NULL);
++  ret = g_initable_new (ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_PROXY, cancellable, error, "g-flags", flags, "g-name", name, "g-bus-type", bus_type, "g-object-path", object_path, "g-interface-name", "org.deepin.dde.Authenticate1.Session", NULL);
+   if (ret != NULL)
+     return ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION (ret);
+   else
+@@ -3165,7 +3213,7 @@ _org_deepin_dde_authenticate1_session_skeleton_handle_method_call (
+   num_params = g_variant_n_children (parameters);
+   num_extra = info->pass_fdlist ? 3 : 2;  paramv = g_new0 (GValue, num_params + num_extra);
+   n = 0;
+-  g_value_init (&paramv[n], TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION);
++  g_value_init (&paramv[n], ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION);
+   g_value_set_object (&paramv[n++], skeleton);
+   g_value_init (&paramv[n], G_TYPE_DBUS_METHOD_INVOCATION);
+   g_value_set_object (&paramv[n++], invocation);
+@@ -3192,7 +3240,7 @@ _org_deepin_dde_authenticate1_session_skeleton_handle_method_call (
+         g_dbus_gvariant_to_gvalue (child, &paramv[n++]);
+       g_variant_unref (child);
+     }
+-  signal_id = g_signal_lookup (info->signal_name, TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION);
++  signal_id = g_signal_lookup (info->signal_name, ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION);
+   g_value_init (&return_value, G_TYPE_BOOLEAN);
+   g_signal_emitv (paramv, signal_id, 0, &return_value);
+   if (!g_value_get_boolean (&return_value))
+@@ -3300,7 +3348,11 @@ org_deepin_dde_authenticate1_session_skeleton_dbus_interface_get_properties (GDB
+ 
+   GVariantBuilder builder;
+   guint n;
+-  g_variant_builder_init (&builder, G_VARIANT_TYPE ("a{sv}"));
++#if GLIB_VERSION_MAX_ALLOWED >= GLIB_VERSION_2_84
++  g_variant_builder_init_static (&builder, G_VARIANT_TYPE ("a{sv}"));
++#else
++  g_variant_builder_init(&builder, G_VARIANT_TYPE ("a{sv}"));
++#endif
+   if (_org_deepin_dde_authenticate1_session_interface_info.parent_struct.properties == NULL)
+     goto out;
+   for (n = 0; _org_deepin_dde_authenticate1_session_interface_info.parent_struct.properties[n] != NULL; n++)
+@@ -3375,11 +3427,11 @@ static void org_deepin_dde_authenticate1_session_skeleton_iface_init (OrgDeepinD
+ #if GLIB_VERSION_MAX_ALLOWED >= GLIB_VERSION_2_38
+ G_DEFINE_TYPE_WITH_CODE (OrgDeepinDdeAuthenticate1SessionSkeleton, org_deepin_dde_authenticate1_session_skeleton, G_TYPE_DBUS_INTERFACE_SKELETON,
+                          G_ADD_PRIVATE (OrgDeepinDdeAuthenticate1SessionSkeleton)
+-                         G_IMPLEMENT_INTERFACE (TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION, org_deepin_dde_authenticate1_session_skeleton_iface_init))
++                         G_IMPLEMENT_INTERFACE (ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION, org_deepin_dde_authenticate1_session_skeleton_iface_init))
+ 
+ #else
+ G_DEFINE_TYPE_WITH_CODE (OrgDeepinDdeAuthenticate1SessionSkeleton, org_deepin_dde_authenticate1_session_skeleton, G_TYPE_DBUS_INTERFACE_SKELETON,
+-                         G_IMPLEMENT_INTERFACE (TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION, org_deepin_dde_authenticate1_session_skeleton_iface_init))
++                         G_IMPLEMENT_INTERFACE (ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION, org_deepin_dde_authenticate1_session_skeleton_iface_init))
+ 
+ #endif
+ static void
+@@ -3421,8 +3473,13 @@ _org_deepin_dde_authenticate1_session_emit_changed (gpointer user_data)
+   guint num_changes;
+ 
+   g_mutex_lock (&skeleton->priv->lock);
++#if GLIB_VERSION_MAX_ALLOWED >= GLIB_VERSION_2_84
++  g_variant_builder_init_static (&builder, G_VARIANT_TYPE ("a{sv}"));
++  g_variant_builder_init_static (&invalidated_builder, G_VARIANT_TYPE ("as"));
++#else
+   g_variant_builder_init (&builder, G_VARIANT_TYPE ("a{sv}"));
+   g_variant_builder_init (&invalidated_builder, G_VARIANT_TYPE ("as"));
++#endif
+   for (l = skeleton->priv->changed_properties, num_changes = 0; l != NULL; l = l->next)
+     {
+       ChangedProperty *cp = l->data;
+@@ -3522,14 +3579,17 @@ org_deepin_dde_authenticate1_session_skeleton_set_property (GObject      *object
+   const GValue *value,
+   GParamSpec   *pspec)
+ {
++  const _ExtendedGDBusPropertyInfo *info;
+   OrgDeepinDdeAuthenticate1SessionSkeleton *skeleton = ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON (object);
+   g_assert (prop_id != 0 && prop_id - 1 < 6);
++  info = (const _ExtendedGDBusPropertyInfo *) _org_deepin_dde_authenticate1_session_property_info_pointers[prop_id - 1];
+   g_mutex_lock (&skeleton->priv->lock);
+   g_object_freeze_notify (object);
+   if (!_g_value_equal (value, &skeleton->priv->properties[prop_id - 1]))
+     {
+-      if (g_dbus_interface_skeleton_get_connection (G_DBUS_INTERFACE_SKELETON (skeleton)) != NULL)
+-        _org_deepin_dde_authenticate1_session_schedule_emit_changed (skeleton, (const _ExtendedGDBusPropertyInfo *) _org_deepin_dde_authenticate1_session_property_info_pointers[prop_id - 1], prop_id, &skeleton->priv->properties[prop_id - 1]);
++      if (g_dbus_interface_skeleton_get_connection (G_DBUS_INTERFACE_SKELETON (skeleton)) != NULL &&
++          info->emits_changed_signal)
++        _org_deepin_dde_authenticate1_session_schedule_emit_changed (skeleton, info, prop_id, &skeleton->priv->properties[prop_id - 1]);
+       g_value_copy (value, &skeleton->priv->properties[prop_id - 1]);
+       g_object_notify_by_pspec (object, pspec);
+     }
+@@ -3543,7 +3603,7 @@ org_deepin_dde_authenticate1_session_skeleton_init (OrgDeepinDdeAuthenticate1Ses
+ #if GLIB_VERSION_MAX_ALLOWED >= GLIB_VERSION_2_38
+   skeleton->priv = org_deepin_dde_authenticate1_session_skeleton_get_instance_private (skeleton);
+ #else
+-  skeleton->priv = G_TYPE_INSTANCE_GET_PRIVATE (skeleton, TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON, OrgDeepinDdeAuthenticate1SessionSkeletonPrivate);
++  skeleton->priv = G_TYPE_INSTANCE_GET_PRIVATE (skeleton, ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_SKELETON, OrgDeepinDdeAuthenticate1SessionSkeletonPrivate);
+ #endif
+ 
+   g_mutex_init (&skeleton->priv->lock);
+@@ -3563,7 +3623,7 @@ org_deepin_dde_authenticate1_session_skeleton_get_is_mfa (OrgDeepinDdeAuthentica
+   OrgDeepinDdeAuthenticate1SessionSkeleton *skeleton = ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON (object);
+   gboolean value;
+   g_mutex_lock (&skeleton->priv->lock);
+-  value = g_value_get_boolean (&(skeleton->priv->properties[0]));
++  value = g_marshal_value_peek_boolean (&(skeleton->priv->properties[0]));
+   g_mutex_unlock (&skeleton->priv->lock);
+   return value;
+ }
+@@ -3574,7 +3634,7 @@ org_deepin_dde_authenticate1_session_skeleton_get_prompt (OrgDeepinDdeAuthentica
+   OrgDeepinDdeAuthenticate1SessionSkeleton *skeleton = ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON (object);
+   const gchar *value;
+   g_mutex_lock (&skeleton->priv->lock);
+-  value = g_value_get_string (&(skeleton->priv->properties[1]));
++  value = g_marshal_value_peek_string (&(skeleton->priv->properties[1]));
+   g_mutex_unlock (&skeleton->priv->lock);
+   return value;
+ }
+@@ -3585,7 +3645,7 @@ org_deepin_dde_authenticate1_session_skeleton_get_factors_info (OrgDeepinDdeAuth
+   OrgDeepinDdeAuthenticate1SessionSkeleton *skeleton = ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON (object);
+   GVariant *value;
+   g_mutex_lock (&skeleton->priv->lock);
+-  value = g_value_get_variant (&(skeleton->priv->properties[2]));
++  value = g_marshal_value_peek_variant (&(skeleton->priv->properties[2]));
+   g_mutex_unlock (&skeleton->priv->lock);
+   return value;
+ }
+@@ -3596,7 +3656,7 @@ org_deepin_dde_authenticate1_session_skeleton_get_username (OrgDeepinDdeAuthenti
+   OrgDeepinDdeAuthenticate1SessionSkeleton *skeleton = ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON (object);
+   const gchar *value;
+   g_mutex_lock (&skeleton->priv->lock);
+-  value = g_value_get_string (&(skeleton->priv->properties[3]));
++  value = g_marshal_value_peek_string (&(skeleton->priv->properties[3]));
+   g_mutex_unlock (&skeleton->priv->lock);
+   return value;
+ }
+@@ -3607,7 +3667,7 @@ org_deepin_dde_authenticate1_session_skeleton_get_pinlen (OrgDeepinDdeAuthentica
+   OrgDeepinDdeAuthenticate1SessionSkeleton *skeleton = ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON (object);
+   gint value;
+   g_mutex_lock (&skeleton->priv->lock);
+-  value = g_value_get_int (&(skeleton->priv->properties[4]));
++  value = g_marshal_value_peek_int (&(skeleton->priv->properties[4]));
+   g_mutex_unlock (&skeleton->priv->lock);
+   return value;
+ }
+@@ -3618,7 +3678,7 @@ org_deepin_dde_authenticate1_session_skeleton_get_prg_path (OrgDeepinDdeAuthenti
+   OrgDeepinDdeAuthenticate1SessionSkeleton *skeleton = ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON (object);
+   const gchar *value;
+   g_mutex_lock (&skeleton->priv->lock);
+-  value = g_value_get_string (&(skeleton->priv->properties[5]));
++  value = g_marshal_value_peek_string (&(skeleton->priv->properties[5]));
+   g_mutex_unlock (&skeleton->priv->lock);
+   return value;
+ }
+@@ -3671,6 +3731,6 @@ org_deepin_dde_authenticate1_session_skeleton_iface_init (OrgDeepinDdeAuthentica
+ OrgDeepinDdeAuthenticate1Session *
+ org_deepin_dde_authenticate1_session_skeleton_new (void)
+ {
+-  return ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION (g_object_new (TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON, NULL));
++  return ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION (g_object_new (ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_SKELETON, NULL));
+ }
+ 
+diff --git a/src/libda/auth/org.deepin.dde.Authenticate1.Session.h b/src/libda/auth/org.deepin.dde.Authenticate1.Session.h
+index 06d5222..0679311 100644
+--- a/src/libda/auth/org.deepin.dde.Authenticate1.Session.h
++++ b/src/libda/auth/org.deepin.dde.Authenticate1.Session.h
+@@ -1,12 +1,13 @@
+ /*
+- * Generated by gdbus-codegen 2.58.3 from org.deepin.dde.Authenticate1.Session.xml. DO NOT EDIT.
++ * This file is generated by gdbus-codegen, do not modify it.
+  *
+  * The license of this code is the same as for the D-Bus interface description
+- * it was derived from.
++ * it was derived from. Note that it links to GLib, so must comply with the
++ * LGPL linking clauses.
+  */
+ 
+-#ifndef __ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_H__
+-#define __ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_H__
++#ifndef __SRC_LIBDA_AUTH_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_H__
++#define __SRC_LIBDA_AUTH_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_H__
+ 
+ #include <gio/gio.h>
+ 
+@@ -16,10 +17,10 @@ G_BEGIN_DECLS
+ /* ------------------------------------------------------------------------ */
+ /* Declarations for org.deepin.dde.Authenticate1.Session */
+ 
+-#define TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION (org_deepin_dde_authenticate1_session_get_type ())
+-#define ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION(o) (G_TYPE_CHECK_INSTANCE_CAST ((o), TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION, OrgDeepinDdeAuthenticate1Session))
+-#define IS_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION(o) (G_TYPE_CHECK_INSTANCE_TYPE ((o), TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION))
+-#define ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_GET_IFACE(o) (G_TYPE_INSTANCE_GET_INTERFACE ((o), TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION, OrgDeepinDdeAuthenticate1SessionIface))
++#define ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION (org_deepin_dde_authenticate1_session_get_type ())
++#define ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION(o) (G_TYPE_CHECK_INSTANCE_CAST ((o), ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION, OrgDeepinDdeAuthenticate1Session))
++#define ORG_DEEPIN_DDE_IS_AUTHENTICATE1_SESSION(o) (G_TYPE_CHECK_INSTANCE_TYPE ((o), ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION))
++#define ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_GET_IFACE(o) (G_TYPE_INSTANCE_GET_INTERFACE ((o), ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION, OrgDeepinDdeAuthenticate1SessionIface))
+ 
+ struct _OrgDeepinDdeAuthenticate1Session;
+ typedef struct _OrgDeepinDdeAuthenticate1Session OrgDeepinDdeAuthenticate1Session;
+@@ -31,12 +32,6 @@ struct _OrgDeepinDdeAuthenticate1SessionIface
+ 
+ 
+ 
+-  gboolean (*handle_encrypt_key) (
+-    OrgDeepinDdeAuthenticate1Session *object,
+-    GDBusMethodInvocation *invocation,
+-    gint arg_encryptType,
+-    GVariant *arg_encryptMethod);
+-
+   gboolean (*handle_end) (
+     OrgDeepinDdeAuthenticate1Session *object,
+     GDBusMethodInvocation *invocation,
+@@ -64,14 +59,10 @@ struct _OrgDeepinDdeAuthenticate1SessionIface
+     GDBusMethodInvocation *invocation,
+     gint arg_method);
+ 
+-  gboolean (*handle_set_symmetric_key) (
+-    OrgDeepinDdeAuthenticate1Session *object,
+-    GDBusMethodInvocation *invocation,
+-    GVariant *arg_key);
+-
+-  gboolean (*handle_set_token) (
++  gboolean (*handle_set_token_by_fd) (
+     OrgDeepinDdeAuthenticate1Session *object,
+     GDBusMethodInvocation *invocation,
++    GUnixFDList *fd_list,
+     gint arg_flag,
+     GVariant *arg_token);
+ 
+@@ -108,13 +99,6 @@ guint org_deepin_dde_authenticate1_session_override_properties (GObjectClass *kl
+ 
+ 
+ /* D-Bus method call completion functions: */
+-void org_deepin_dde_authenticate1_session_complete_encrypt_key (
+-    OrgDeepinDdeAuthenticate1Session *object,
+-    GDBusMethodInvocation *invocation,
+-    gint encType,
+-    GVariant *encMethod,
+-    const gchar *pubKey);
+-
+ void org_deepin_dde_authenticate1_session_complete_end (
+     OrgDeepinDdeAuthenticate1Session *object,
+     GDBusMethodInvocation *invocation,
+@@ -142,19 +126,16 @@ void org_deepin_dde_authenticate1_session_complete_set_quit_flag (
+     OrgDeepinDdeAuthenticate1Session *object,
+     GDBusMethodInvocation *invocation);
+ 
+-void org_deepin_dde_authenticate1_session_complete_set_token (
++void org_deepin_dde_authenticate1_session_complete_set_token_by_fd (
+     OrgDeepinDdeAuthenticate1Session *object,
+-    GDBusMethodInvocation *invocation);
++    GDBusMethodInvocation *invocation,
++    GUnixFDList *fd_list);
+ 
+ void org_deepin_dde_authenticate1_session_complete_start (
+     OrgDeepinDdeAuthenticate1Session *object,
+     GDBusMethodInvocation *invocation,
+     gint failNum);
+ 
+-void org_deepin_dde_authenticate1_session_complete_set_symmetric_key (
+-    OrgDeepinDdeAuthenticate1Session *object,
+-    GDBusMethodInvocation *invocation);
+-
+ 
+ 
+ /* D-Bus signal emissions functions: */
+@@ -167,32 +148,6 @@ void org_deepin_dde_authenticate1_session_emit_status (
+ 
+ 
+ /* D-Bus method calls: */
+-void org_deepin_dde_authenticate1_session_call_encrypt_key (
+-    OrgDeepinDdeAuthenticate1Session *proxy,
+-    gint arg_encryptType,
+-    GVariant *arg_encryptMethod,
+-    GCancellable *cancellable,
+-    GAsyncReadyCallback callback,
+-    gpointer user_data);
+-
+-gboolean org_deepin_dde_authenticate1_session_call_encrypt_key_finish (
+-    OrgDeepinDdeAuthenticate1Session *proxy,
+-    gint *out_encType,
+-    GVariant **out_encMethod,
+-    gchar **out_pubKey,
+-    GAsyncResult *res,
+-    GError **error);
+-
+-gboolean org_deepin_dde_authenticate1_session_call_encrypt_key_sync (
+-    OrgDeepinDdeAuthenticate1Session *proxy,
+-    gint arg_encryptType,
+-    GVariant *arg_encryptMethod,
+-    gint *out_encType,
+-    GVariant **out_encMethod,
+-    gchar **out_pubKey,
+-    GCancellable *cancellable,
+-    GError **error);
+-
+ void org_deepin_dde_authenticate1_session_call_end (
+     OrgDeepinDdeAuthenticate1Session *proxy,
+     gint arg_flag,
+@@ -301,23 +256,27 @@ gboolean org_deepin_dde_authenticate1_session_call_set_quit_flag_sync (
+     GCancellable *cancellable,
+     GError **error);
+ 
+-void org_deepin_dde_authenticate1_session_call_set_token (
++void org_deepin_dde_authenticate1_session_call_set_token_by_fd (
+     OrgDeepinDdeAuthenticate1Session *proxy,
+     gint arg_flag,
+     GVariant *arg_token,
++    GUnixFDList *fd_list,
+     GCancellable *cancellable,
+     GAsyncReadyCallback callback,
+     gpointer user_data);
+ 
+-gboolean org_deepin_dde_authenticate1_session_call_set_token_finish (
++gboolean org_deepin_dde_authenticate1_session_call_set_token_by_fd_finish (
+     OrgDeepinDdeAuthenticate1Session *proxy,
++    GUnixFDList **out_fd_list,
+     GAsyncResult *res,
+     GError **error);
+ 
+-gboolean org_deepin_dde_authenticate1_session_call_set_token_sync (
++gboolean org_deepin_dde_authenticate1_session_call_set_token_by_fd_sync (
+     OrgDeepinDdeAuthenticate1Session *proxy,
+     gint arg_flag,
+     GVariant *arg_token,
++    GUnixFDList  *fd_list,
++    GUnixFDList **out_fd_list,
+     GCancellable *cancellable,
+     GError **error);
+ 
+@@ -343,24 +302,6 @@ gboolean org_deepin_dde_authenticate1_session_call_start_sync (
+     GCancellable *cancellable,
+     GError **error);
+ 
+-void org_deepin_dde_authenticate1_session_call_set_symmetric_key (
+-    OrgDeepinDdeAuthenticate1Session *proxy,
+-    GVariant *arg_key,
+-    GCancellable *cancellable,
+-    GAsyncReadyCallback callback,
+-    gpointer user_data);
+-
+-gboolean org_deepin_dde_authenticate1_session_call_set_symmetric_key_finish (
+-    OrgDeepinDdeAuthenticate1Session *proxy,
+-    GAsyncResult *res,
+-    GError **error);
+-
+-gboolean org_deepin_dde_authenticate1_session_call_set_symmetric_key_sync (
+-    OrgDeepinDdeAuthenticate1Session *proxy,
+-    GVariant *arg_key,
+-    GCancellable *cancellable,
+-    GError **error);
+-
+ 
+ 
+ /* D-Bus property accessors: */
+@@ -389,12 +330,12 @@ void org_deepin_dde_authenticate1_session_set_prg_path (OrgDeepinDdeAuthenticate
+ 
+ /* ---- */
+ 
+-#define TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY (org_deepin_dde_authenticate1_session_proxy_get_type ())
+-#define ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY(o) (G_TYPE_CHECK_INSTANCE_CAST ((o), TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY, OrgDeepinDdeAuthenticate1SessionProxy))
+-#define ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY_CLASS(k) (G_TYPE_CHECK_CLASS_CAST ((k), TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY, OrgDeepinDdeAuthenticate1SessionProxyClass))
+-#define ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY_GET_CLASS(o) (G_TYPE_INSTANCE_GET_CLASS ((o), TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY, OrgDeepinDdeAuthenticate1SessionProxyClass))
+-#define IS_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY(o) (G_TYPE_CHECK_INSTANCE_TYPE ((o), TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY))
+-#define IS_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY_CLASS(k) (G_TYPE_CHECK_CLASS_TYPE ((k), TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY))
++#define ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_PROXY (org_deepin_dde_authenticate1_session_proxy_get_type ())
++#define ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY(o) (G_TYPE_CHECK_INSTANCE_CAST ((o), ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_PROXY, OrgDeepinDdeAuthenticate1SessionProxy))
++#define ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY_CLASS(k) (G_TYPE_CHECK_CLASS_CAST ((k), ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_PROXY, OrgDeepinDdeAuthenticate1SessionProxyClass))
++#define ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_PROXY_GET_CLASS(o) (G_TYPE_INSTANCE_GET_CLASS ((o), ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_PROXY, OrgDeepinDdeAuthenticate1SessionProxyClass))
++#define ORG_DEEPIN_DDE_IS_AUTHENTICATE1_SESSION_PROXY(o) (G_TYPE_CHECK_INSTANCE_TYPE ((o), ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_PROXY))
++#define ORG_DEEPIN_DDE_IS_AUTHENTICATE1_SESSION_PROXY_CLASS(k) (G_TYPE_CHECK_CLASS_TYPE ((k), ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_PROXY))
+ 
+ typedef struct _OrgDeepinDdeAuthenticate1SessionProxy OrgDeepinDdeAuthenticate1SessionProxy;
+ typedef struct _OrgDeepinDdeAuthenticate1SessionProxyClass OrgDeepinDdeAuthenticate1SessionProxyClass;
+@@ -459,12 +400,12 @@ OrgDeepinDdeAuthenticate1Session *org_deepin_dde_authenticate1_session_proxy_new
+ 
+ /* ---- */
+ 
+-#define TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON (org_deepin_dde_authenticate1_session_skeleton_get_type ())
+-#define ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON(o) (G_TYPE_CHECK_INSTANCE_CAST ((o), TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON, OrgDeepinDdeAuthenticate1SessionSkeleton))
+-#define ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON_CLASS(k) (G_TYPE_CHECK_CLASS_CAST ((k), TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON, OrgDeepinDdeAuthenticate1SessionSkeletonClass))
+-#define ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON_GET_CLASS(o) (G_TYPE_INSTANCE_GET_CLASS ((o), TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON, OrgDeepinDdeAuthenticate1SessionSkeletonClass))
+-#define IS_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON(o) (G_TYPE_CHECK_INSTANCE_TYPE ((o), TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON))
+-#define IS_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON_CLASS(k) (G_TYPE_CHECK_CLASS_TYPE ((k), TYPE_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON))
++#define ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_SKELETON (org_deepin_dde_authenticate1_session_skeleton_get_type ())
++#define ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON(o) (G_TYPE_CHECK_INSTANCE_CAST ((o), ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_SKELETON, OrgDeepinDdeAuthenticate1SessionSkeleton))
++#define ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON_CLASS(k) (G_TYPE_CHECK_CLASS_CAST ((k), ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_SKELETON, OrgDeepinDdeAuthenticate1SessionSkeletonClass))
++#define ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_SKELETON_GET_CLASS(o) (G_TYPE_INSTANCE_GET_CLASS ((o), ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_SKELETON, OrgDeepinDdeAuthenticate1SessionSkeletonClass))
++#define ORG_DEEPIN_DDE_IS_AUTHENTICATE1_SESSION_SKELETON(o) (G_TYPE_CHECK_INSTANCE_TYPE ((o), ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_SKELETON))
++#define ORG_DEEPIN_DDE_IS_AUTHENTICATE1_SESSION_SKELETON_CLASS(k) (G_TYPE_CHECK_CLASS_TYPE ((k), ORG_DEEPIN_DDE_TYPE_AUTHENTICATE1_SESSION_SKELETON))
+ 
+ typedef struct _OrgDeepinDdeAuthenticate1SessionSkeleton OrgDeepinDdeAuthenticate1SessionSkeleton;
+ typedef struct _OrgDeepinDdeAuthenticate1SessionSkeletonClass OrgDeepinDdeAuthenticate1SessionSkeletonClass;
+@@ -493,4 +434,4 @@ OrgDeepinDdeAuthenticate1Session *org_deepin_dde_authenticate1_session_skeleton_
+ 
+ G_END_DECLS
+ 
+-#endif /* __ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_H__ */
++#endif /* __SRC_LIBDA_AUTH_ORG_DEEPIN_DDE_AUTHENTICATE1_SESSION_H__ */
+diff --git a/src/libda/auth/org.deepin.dde.Authenticate1.Session.xml b/src/libda/auth/org.deepin.dde.Authenticate1.Session.xml
+index e92df50..5d3b0fe 100644
+--- a/src/libda/auth/org.deepin.dde.Authenticate1.Session.xml
++++ b/src/libda/auth/org.deepin.dde.Authenticate1.Session.xml
+@@ -2,13 +2,6 @@
+ 	 "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+ <node>
+     <interface name="org.deepin.dde.Authenticate1.Session">
+-        <method name="EncryptKey">
+-            <arg name="encryptType" type="i" direction="in"></arg>
+-            <arg name="encryptMethod" type="ai" direction="in"></arg>
+-            <arg name="encType" type="i" direction="out"></arg>
+-            <arg name="encMethod" type="ai" direction="out"></arg>
+-            <arg name="pubKey" type="s" direction="out"></arg>
+-        </method>
+         <method name="End">
+             <arg name="flag" type="i" direction="in"></arg>
+             <arg name="failNum" type="i" direction="out"></arg>
+@@ -25,18 +18,16 @@
+         <method name="SetQuitFlag">
+             <arg name="method" type="i" direction="in"></arg>
+         </method>
+-        <method name="SetToken">
++        <method name="SetTokenByFD">
++            <annotation name="org.gtk.GDBus.C.UnixFD" value="true"/>
+             <arg name="flag" type="i" direction="in"></arg>
+-            <arg name="token" type="ay" direction="in"></arg>
++            <arg name="token" type="h" direction="in"></arg>
+         </method>
+         <method name="Start">
+             <arg name="flag" type="i" direction="in"></arg>
+             <arg name="timeout" type="i" direction="in"></arg>
+             <arg name="failNum" type="i" direction="out"></arg>
+         </method>
+-        <method name="SetSymmetricKey">
+-            <arg name="key" type="ay" direction="in"></arg>
+-        </method>
+         <signal name="Status">
+             <arg name="flag" type="i"></arg>
+             <arg name="status" type="i"></arg>
+diff --git a/src/libda/encrypt/aes.c b/src/libda/encrypt/aes.c
+deleted file mode 100644
+index ddf05c3..0000000
+--- a/src/libda/encrypt/aes.c
++++ /dev/null
+@@ -1,80 +0,0 @@
+-#include <openssl/pem.h>
+-#include <openssl/err.h>
+-#include <openssl/aes.h>
+-#include <string.h>
+-
+-int aes_cbc_encrypt(const char *src,
+-                    int srcLen,
+-                    char *key,
+-                    int keyLen,
+-                    char **cipher_text,
+-                    int *outLen)
+-{
+-    int blockCount = 0;
+-    int quotient = srcLen / AES_BLOCK_SIZE;
+-    int mod = srcLen % AES_BLOCK_SIZE;
+-    blockCount = quotient + 1;
+-
+-    int padding = AES_BLOCK_SIZE - mod;
+-    char *in = (char *)malloc(AES_BLOCK_SIZE * blockCount);
+-    memset(in, padding, AES_BLOCK_SIZE * blockCount);
+-    memcpy(in, src, srcLen);
+-
+-    // out
+-    char *out = (char *)malloc(AES_BLOCK_SIZE * blockCount);
+-    memset(out, 0x00, AES_BLOCK_SIZE * blockCount);
+-    *outLen = AES_BLOCK_SIZE * blockCount;
+-
+-    //初始向量为全0
+-    unsigned char iv[AES_BLOCK_SIZE];
+-    memset(iv, 0x00, AES_BLOCK_SIZE);
+-
+-    //开始加密
+-    AES_KEY aes;
+-    if (AES_set_encrypt_key((unsigned char *)key, keyLen * 8, &aes) < 0)
+-    {
+-        if (in) {
+-            free(in);
+-        }
+-        if (out) {
+-            free(out);
+-        }
+-        return -1;
+-    }
+-    AES_cbc_encrypt((unsigned char *)in,
+-                    (unsigned char *)out,
+-                    AES_BLOCK_SIZE * blockCount,
+-                    &aes,
+-                    iv,
+-                    AES_ENCRYPT);
+-    free(in);
+-    *cipher_text = out;
+-
+-    return 0;
+-}
+-
+-int aes_cbc_decrypt(unsigned char *src, int src_len, unsigned char *key,
+-                    int key_len, char **orig_text, int *out_len) {
+-  //初始向量为全0
+-  unsigned char iv[AES_BLOCK_SIZE];
+-  memset(iv, 0x00, AES_BLOCK_SIZE);
+-
+-  //开始加密
+-  AES_KEY aes;
+-  if (AES_set_decrypt_key((unsigned char *)key, key_len * 8, &aes) < 0) {
+-    return -1;
+-  }
+-  char *tmp = (char *)malloc(src_len);
+-  memset(tmp, 0x00, src_len);
+-  AES_cbc_encrypt((unsigned char *)src, (unsigned char *)tmp, src_len, &aes, iv,
+-                  AES_DECRYPT);
+-
+-  // PKCS5 UNPADDING
+-  int unpadding = tmp[src_len - 1];
+-  *out_len = src_len - unpadding;
+-  *orig_text = (char *)malloc(*out_len);
+-  memcpy(*orig_text, tmp, *out_len);
+-
+-  free(tmp);
+-  return 0;
+-}
+diff --git a/src/libda/encrypt/aes.h b/src/libda/encrypt/aes.h
+deleted file mode 100644
+index 08099be..0000000
+--- a/src/libda/encrypt/aes.h
++++ /dev/null
+@@ -1,15 +0,0 @@
+-#pragma once
+-
+-#ifdef __cplusplus
+-extern "C" {
+-#endif
+-
+-int aes_cbc_encrypt(const char *src, int srcLen, char *key, int keyLen,
+-                    char **cipher_text, int *outLen);
+-
+-int aes_cbc_decrypt(unsigned char *src, int src_len, unsigned char *key,
+-                    int key_len, char **orig_text, int *out_len);
+-
+-#ifdef __cplusplus
+-}
+-#endif
+diff --git a/src/libda/encrypt/rsa.c b/src/libda/encrypt/rsa.c
+deleted file mode 100644
+index c661468..0000000
+--- a/src/libda/encrypt/rsa.c
++++ /dev/null
+@@ -1,97 +0,0 @@
+-
+-#include <openssl/rsa.h>
+-#include <openssl/pem.h>
+-#include <openssl/err.h>
+-#include "rsa.h"
+-#include <time.h>
+-#include <stdlib.h>
+-#include <string.h>
+-#include <glib-2.0/glib.h>
+-
+-struct _pub_key
+-{
+-    int algType;
+-    int *flags;
+-    char *pubkey;
+-    RSA *rsa;
+-};
+-
+-#define PKCS1_HEADER "-----BEGIN RSA PUBLIC KEY-----"
+-#define PKCS8_HEADER "-----BEGIN PUBLIC KEY-----"
+-
+-int gen_rsa_pubkey(pub_key *pk, char *key)
+-{
+-    BIO *bio;
+-    int ret = 0;
+-
+-    bio = BIO_new(BIO_s_mem());
+-    if (!bio)
+-    {
+-        ret = -1;
+-        goto finished;
+-    }
+-
+-    BIO_puts(bio, key);
+-
+-    if (0 == strncmp(key, PKCS8_HEADER, strlen(PKCS8_HEADER)))
+-    {
+-        PEM_read_bio_RSA_PUBKEY(bio, &pk->rsa, NULL, NULL);
+-    }
+-    else if (0 == strncmp(key, PKCS1_HEADER, strlen(PKCS1_HEADER)))
+-    {
+-        PEM_read_bio_RSAPublicKey(bio, &pk->rsa, NULL, NULL);
+-    }
+-
+-finished:
+-    if (bio)
+-        BIO_free(bio);
+-    return ret;
+-}
+-
+-void create_symmetric_key(char **symmetric_key)
+-{
+-    char *key = (char *)malloc(20);
+-    srand(time(NULL));
+-    int rand_num = (10000000 + rand() % 10000000) % 100000000;
+-    sprintf(key, "%d%d", rand_num, rand_num);
+-    *symmetric_key = g_strdup(key);
+-
+-    free(key);
+-}
+-
+-int rsa_encrypt_data(pub_key *pk, char *origin_data, char **cipher_text)
+-{
+-    if (!pk || !pk->rsa)
+-    {
+-        return -1;
+-    }
+-
+-    int clipSize = RSA_size(pk->rsa);
+-    *cipher_text = (char *)malloc(clipSize);
+-
+-    int ret = RSA_public_encrypt(strlen(origin_data),
+-                                 (const unsigned char *)origin_data,
+-                                 (unsigned char *)*cipher_text,
+-                                 pk->rsa,
+-                                 RSA_PKCS1_PADDING);
+-    return ret;
+-}
+-
+-pub_key *create_pub_key()
+-{
+-    pub_key *pk = (pub_key *)malloc(sizeof(pub_key));
+-    memset(pk, 0, sizeof(pub_key));
+-    return pk;
+-}
+-
+-void pub_key_free(pub_key *pk)
+-{
+-    if (pk)
+-    {
+-        if (pk->rsa)
+-        {
+-            RSA_free(pk->rsa);
+-        }
+-        free(pk);
+-    }
+-}
+\ No newline at end of file
+diff --git a/src/libda/encrypt/rsa.h b/src/libda/encrypt/rsa.h
+deleted file mode 100644
+index 6e821ba..0000000
+--- a/src/libda/encrypt/rsa.h
++++ /dev/null
+@@ -1,21 +0,0 @@
+-#pragma once
+-
+-#ifdef __cplusplus
+-extern "C" {
+-#endif
+-
+-typedef struct _pub_key pub_key;
+-
+-pub_key *create_pub_key();
+-
+-void pub_key_free(pub_key *pk);
+-
+-int gen_rsa_pubkey(pub_key *pk, char *key);
+-
+-void create_symmetric_key(char **symmetric_key);
+-
+-int rsa_encrypt_data(pub_key *pk, char *origin_data, char **cipher_text);
+-
+-#ifdef __cplusplus
+-}
+-#endif
+diff --git a/src/libda/libdeepin-authenticate.h b/src/libda/libdeepin-authenticate.h
+index 3b58e74..dd59079 100644
+--- a/src/libda/libdeepin-authenticate.h
++++ b/src/libda/libdeepin-authenticate.h
+@@ -1,4 +1,2 @@
+ #include "./auth/auth.h"
+-#include "./auth/text.h"
+-#include "./encrypt/aes.h"
+-#include "./encrypt/rsa.h"
+\ No newline at end of file
++#include "./auth/text.h"
+\ No newline at end of file
+diff --git a/src/polkitagent/meson.build b/src/polkitagent/meson.build
+index 6803ef0..b3f6990 100644
+--- a/src/polkitagent/meson.build
++++ b/src/polkitagent/meson.build
+@@ -126,14 +126,12 @@ deepin_sources = files(
+   source_root + '/src/libda/auth/org.deepin.dde.Authenticate1.c',
+   source_root + '/src/libda/auth/org.deepin.dde.Authenticate1.Session.c',
+   source_root + '/src/libda/auth/text.c',
+-  source_root + '/src/libda/encrypt/aes.c',
+-  source_root + '/src/libda/encrypt/rsa.c',
+ )
+ executable(
+   'polkit-agent-helper-deepin',
+   deepin_sources,
+   include_directories: top_inc,
+-  dependencies: deps + [gtk2_dep, json_c_dep, json_glib_dep, openssl_dep],
++  dependencies: deps + [json_c_dep, json_glib_dep],
+   c_args: '-D_POLKIT_COMPILATION',
+   install: true,
+   install_dir: pk_libprivdir,
+diff --git a/src/polkitagent/polkitagenthelper-deepin.c b/src/polkitagent/polkitagenthelper-deepin.c
+index f42001f..69302a5 100644
+--- a/src/polkitagent/polkitagenthelper-deepin.c
++++ b/src/polkitagent/polkitagenthelper-deepin.c
+@@ -231,13 +231,19 @@ bool do_parser_work(helper_ctrl_info_t *hci)
+     hci->auth_flags = json_object_get_int_member(root_obj, "auth_flags");
+     const gchar *token_str = json_object_get_string_member(root_obj, "token");
+ 
++    memset(hci->token, 0, sizeof(hci->token));
+     if (token_str)
+     {
+-        memcpy(hci->token, token_str, strlen(token_str));
++        size_t token_len = strlen(token_str);
++        if (token_len >= sizeof(hci->token))
++        {
++            token_len = sizeof(hci->token) - 1;
++        }
++        memcpy(hci->token, token_str, token_len);
++        hci->token[token_len] = '\0';
+     }
+ 
+-    json_node_unref(root);
+-    json_object_unref(root_obj);
++    /* root and root_obj are owned by the parser and must not be unreffed. */
+     g_object_unref(parser);
+ 
+     return true;
+@@ -280,7 +286,7 @@ void auth_ctrl_callback(void *userdata, helper_ctrl_info_t *hci)
+     else if (pda->hci->op_code == OP_CODE_TOKEN)
+     {
+         da_error *error;
+-        da_session_set_token(pda->da, pda->hci->auth_flags, pda->hci->token, &error);
++        da_session_set_token_by_fd(pda->da, pda->hci->auth_flags, pda->hci->token, &error);
+     }
+ }
+ 
+@@ -472,10 +478,26 @@ void sig_handler(struct sigaction *act)
+     }
+ }
+ 
++static void stop_parser_thread(polkit_da_obj *pda)
++{
++    if (!pda || !pda->pid)
++    {
++        return;
++    }
++
++    /* The parser normally blocks in fgets(stdin). Leaving it alive deadlocks
++     * glibc's stdio cleanup, which tries to acquire the stdin lock at exit. */
++    pthread_cancel(pda->pid);
++    pthread_join(pda->pid, NULL);
++    pda->pid = 0;
++}
++
+ void helper_exit(polkit_da_obj *pda, bool result)
+ {
+     da_error *errors = NULL;
+ 
++    stop_parser_thread(pda);
++
+     int fail_num = 0;
+     if (pda && pda->da)
+     {
+@@ -604,6 +626,7 @@ int main(int argc, char *argv[])
+     }
+ 
+     pda->hci = (helper_ctrl_info_t *)malloc(sizeof(helper_ctrl_info_t));
++    memset(pda->hci, 0, sizeof(helper_ctrl_info_t));
+     pda->ac_cb = auth_ctrl_callback;
+ 
+     ret = pthread_create(&pda->pid, NULL, parser_ctrl_info_loop, pda);
