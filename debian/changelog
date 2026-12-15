@@ -1,3 +1,13 @@
+policykit-1 (126-2deepin7) unstable; urgency=medium
+
+  * Migrate DA token submission to Authenticate1 SetTokenByFD
+    - Remove legacy EncryptKey, SetSymmetricKey and SetToken calls
+    - Fix helper token buffer initialization and JSON reference handling
+    - Fix helper exit deadlock by stopping the stdin parser thread
+    - Guard PolkitAgentSession writes after the helper exits
+
+ -- fuleyi <fuleyi@uniontech.com>  Tue, 15 Dec 2026 17:21:00 +0800
+
 policykit-1 (126-2deepin6) unstable; urgency=medium
 
   * Fix UT-2026-0138: local privilege escalation in polkit-agent-helper-deepin
