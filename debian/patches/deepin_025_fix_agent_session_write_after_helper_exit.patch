@@ -1,0 +1,31 @@
+--- a/src/polkitagent/polkitagentsession.c
++++ b/src/polkitagent/polkitagentsession.c
+@@ -761,6 +761,15 @@
+ 
+   add_newline = (response[response_len] != '\n');
+ 
++  /* The helper may have already exited (completed/killed) by the time a
++   * pending UI response arrives; writing to a torn-down or NULL stream
++   * would hit the GOutputStream precondition assertion. */
++  if (!session->helper_is_running || session->child_stdin == NULL)
++    {
++      g_warning ("polkit_agent_session_response_ex: helper is not running; dropping response");
++      return;
++    }
++
+   if (session->deepin_authentication_ok)
+   {
+     char *json_data = NULL;
+@@ -791,6 +800,12 @@
+     return;
+   }
+ 
++  if (!session->helper_is_running || session->child_stdin == NULL)
++    {
++      g_warning ("polkit_agent_session_ctrl: helper is not running; dropping ctrl message");
++      return;
++    }
++
+   char *json_data = NULL;
+   int json_data_length = 0;
+   gen_auth_ctrl_string_with_wrap(ctrl, flags, "", &json_data, &json_data_length);
